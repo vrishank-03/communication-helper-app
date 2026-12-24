@@ -1,9 +1,41 @@
 # core/database.py
 """
-PostgreSQL connection management and schema initialization.
+PostgreSQL connection management and fail-fast Alembic schema revision verification.
+
+Schema DDL is managed exclusively via Alembic migrations (`alembic upgrade head`),
+never executed dynamically during Streamlit page reruns.
 """
+
+from functools import lru_cache
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import psycopg2
-from core.config import DATABASE_URL, logger
+from psycopg2 import errors as pg_errors
+
+from core.config import BASE_DIR, DATABASE_URL, logger
+
+ALEMBIC_INI_PATH = BASE_DIR / "alembic.ini"
+
+# Cached once per Python process after a successful startup verification so
+# Streamlit widget reruns incur zero schema queries and zero DDL table locks.
+_verified_revision: str | None = None
+
+
+class SchemaVersionError(RuntimeError):
+    """Raised when the PostgreSQL database migration revision does not match codebase head."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        expected_revision: str | None = None,
+        current_revisions: tuple[str, ...] | None = None,
+    ):
+        super().__init__(message)
+        self.expected_revision = expected_revision
+        self.current_revisions = current_revisions
+
 
 def get_conn():
     """Return a fresh psycopg2 connection. Callers must close or use `with`."""
@@ -13,144 +45,111 @@ def get_conn():
         logger.critical(f"core.database - Database connection failed: {e}")
         raise
 
-def init_db():
-    """Create all tables if they don't already exist."""
-    logger.info("core.database - Initializing database schema...")
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            # 1. Identity layer
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS educators (
-                    id    TEXT PRIMARY KEY,
-                    name  TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
 
-            # 2. Evaluation state-machine
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS evaluation_sessions (
-                    id            TEXT PRIMARY KEY,
-                    educator_id   TEXT REFERENCES educators(id),
-                    scenario      TEXT NOT NULL,
-                    nonce         TEXT,
-                    phase         TEXT NOT NULL DEFAULT 'AWAITING_VIDEO',
-                    round_number  INTEGER NOT NULL DEFAULT 1,
-                    conversation  JSONB NOT NULL DEFAULT '[]'::jsonb,
-                    state_data    JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
+@lru_cache(maxsize=1)
+def get_expected_revision() -> str:
+    """Return the single expected Alembic head revision configured in this repository."""
+    if not ALEMBIC_INI_PATH.exists():
+        raise SchemaVersionError(
+            f"Alembic configuration file missing at '{ALEMBIC_INI_PATH}'."
+        )
 
-            # 3. Anti-replay / integrity layer
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS submissions (
-                    id           TEXT PRIMARY KEY,
-                    session_id   TEXT REFERENCES evaluation_sessions(id),
-                    educator_id  TEXT REFERENCES educators(id),
-                    file_sha256  TEXT UNIQUE NOT NULL,
-                    task_type    TEXT NOT NULL,
-                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
+    alembic_cfg = Config(str(ALEMBIC_INI_PATH))
+    script_dir = ScriptDirectory.from_config(alembic_cfg)
+    heads = script_dir.get_heads()
 
-            # 4. Educator flag / dispute system
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS evaluation_flags (
-                    id           TEXT PRIMARY KEY,
-                    session_id   TEXT REFERENCES evaluation_sessions(id),
-                    educator_id  TEXT REFERENCES educators(id),
-                    reason       TEXT NOT NULL,
-                    details      TEXT,
-                    screenshot_1 TEXT,
-                    screenshot_2 TEXT,
-                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
+    if len(heads) != 1:
+        raise SchemaVersionError(
+            f"Expected exactly 1 Alembic head revision in codebase, found {len(heads)}: {heads}."
+        )
+    return heads[0]
 
-            # 5. Flag resolution tracking (safe to re-run on existing databases)
-            cur.execute("""
-                ALTER TABLE evaluation_flags
-                    ADD COLUMN IF NOT EXISTS status          TEXT NOT NULL DEFAULT 'OPEN',
-                    ADD COLUMN IF NOT EXISTS resolution_note TEXT,
-                    ADD COLUMN IF NOT EXISTS resolved_at     TIMESTAMP
-            """)
 
-            # 6. Video integrity fingerprints (only verified rows are used as references)
-            cur.execute("""
-                ALTER TABLE submissions
-                    ADD COLUMN IF NOT EXISTS frame_hashes   JSONB,
-                    ADD COLUMN IF NOT EXISTS face_embedding JSONB,
-                    ADD COLUMN IF NOT EXISTS thumbnail      TEXT,
-                    ADD COLUMN IF NOT EXISTS verified       BOOLEAN NOT NULL DEFAULT FALSE
-            """)
+def get_current_db_revisions(conn=None) -> tuple[str, ...] | None:
+    """
+    Query `alembic_version` and return a sorted tuple of applied revision IDs,
+    or `None` if the `alembic_version` table does not exist yet.
+    """
+    def _query(active_conn) -> tuple[str, ...] | None:
+        try:
+            with active_conn.cursor() as cur:
+                cur.execute("SELECT version_num FROM alembic_version")
+                rows = cur.fetchall()
+            return tuple(sorted(str(r[0]) for r in rows if r and r[0]))
+        except pg_errors.UndefinedTable:
+            active_conn.rollback()
+            return None
 
-            # 7. Educator suspension (set by admins after a confirmed conduct/integrity violation)
-            cur.execute("""
-                ALTER TABLE educators
-                    ADD COLUMN IF NOT EXISTS suspended_at      TIMESTAMP,
-                    ADD COLUMN IF NOT EXISTS suspension_reason TEXT
-            """)
+    if conn is not None:
+        return _query(conn)
 
-            # 8. Attempts an admin has waived from the weekly limit
-            cur.execute("""
-                ALTER TABLE evaluation_sessions
-                    ADD COLUMN IF NOT EXISTS excluded_from_limit BOOLEAN NOT NULL DEFAULT FALSE
-            """)
+    with get_conn() as managed_conn:
+        return _query(managed_conn)
 
-            # 9. Richer ticket metadata (conduct severity, structured evidence, who resolved it and how)
-            cur.execute("""
-                ALTER TABLE evaluation_flags
-                    ADD COLUMN IF NOT EXISTS severity          TEXT,
-                    ADD COLUMN IF NOT EXISTS meta              JSONB,
-                    ADD COLUMN IF NOT EXISTS resolution_action TEXT,
-                    ADD COLUMN IF NOT EXISTS resolved_by       TEXT
-            """)
 
-            # 10. One row per worker attempt: feeds the AI/system health view
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS processing_events (
-                    id                  SERIAL PRIMARY KEY,
-                    session_id          TEXT,
-                    job_id              TEXT,
-                    task_type           TEXT,
-                    attempt             INTEGER,
-                    outcome             TEXT,
-                    error_kind          TEXT,
-                    error_message       TEXT,
-                    transcription_model TEXT,
-                    grading_model       TEXT,
-                    model_trace         JSONB,
-                    duration_seconds    DOUBLE PRECISION,
-                    started_at          TIMESTAMP,
-                    finished_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
+def reset_schema_check_cache() -> None:
+    """Clear the in-process schema verification cache (used by tests and CLI tools)."""
+    global _verified_revision
+    _verified_revision = None
 
-            # 11. Admin audit trail
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS admin_audit_log (
-                    id            SERIAL PRIMARY KEY,
-                    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    admin_name    TEXT,
-                    action        TEXT NOT NULL,
-                    target_type   TEXT,
-                    target_id     TEXT,
-                    session_id    TEXT,
-                    note          TEXT,
-                    internal_note TEXT,
-                    meta          JSONB
-                )
-            """)
 
-            # 12. Soft locks so two reviewers don't work the same ticket
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS admin_claims (
-                    item_key   TEXT PRIMARY KEY,
-                    admin_name TEXT NOT NULL,
-                    claimed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-        conn.commit()
-    logger.info("core.database - Schema bootstrap complete.")
+def verify_db_schema(*, force: bool = False, conn=None) -> str:
+    """
+    Verify that the PostgreSQL database's Alembic revision matches codebase head.
+
+    Caches a successful check per process so Streamlit reruns perform zero DB round-trips,
+    while never caching failures so fixing migrations unblocks startup immediately.
+    """
+    global _verified_revision
+
+    expected = get_expected_revision()
+    if not force and conn is None and _verified_revision == expected:
+        return expected
+
+    current = get_current_db_revisions(conn=conn)
+
+    if current is None:
+        msg = (
+            f"Database migration table 'alembic_version' is missing "
+            f"(application expects revision '{expected}'). "
+            f"Run 'alembic upgrade head' for a new database, or "
+            f"'alembic stamp head' for an existing pre-Alembic database."
+        )
+        logger.critical(f"core.database - {msg}")
+        raise SchemaVersionError(
+            msg,
+            expected_revision=expected,
+            current_revisions=None,
+        )
+
+    if len(current) == 0:
+        msg = (
+            f"Database has no applied Alembic revision ('alembic_version' is empty), "
+            f"but application expects '{expected}'. Run 'alembic upgrade head'."
+        )
+        logger.critical(f"core.database - {msg}")
+        raise SchemaVersionError(
+            msg,
+            expected_revision=expected,
+            current_revisions=current,
+        )
+
+    if current != (expected,):
+        actual_str = ", ".join(current)
+        msg = (
+            f"Database schema revision mismatch: database is at '{actual_str}', "
+            f"but application expects '{expected}'. "
+            f"Run 'alembic upgrade head' before starting the application."
+        )
+        logger.critical(f"core.database - {msg}")
+        raise SchemaVersionError(
+            msg,
+            expected_revision=expected,
+            current_revisions=current,
+        )
+
+    if conn is None:
+        _verified_revision = expected
+
+    logger.info(f"core.database - Verified database schema revision: {expected}")
+    return expected

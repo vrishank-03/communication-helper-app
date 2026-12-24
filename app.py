@@ -9,7 +9,7 @@ import json
 import time
 import streamlit as st
 
-from core.database import init_db
+from core.database import SchemaVersionError, verify_db_schema
 from core.config import WEEKLY_EVAL_LIMIT
 from core.models import SESSION_DEFAULTS
 
@@ -28,13 +28,18 @@ from worker.task import process_video_submission
 # ═════════════════════════════════════════════════════════════
 # INITIALIZATION
 # ═════════════════════════════════════════════════════════════
-init_db()
-
 st.set_page_config(
     page_title="OLL Evaluation System",
     page_icon="assets/oll_favicon.png", # Using your specific asset
     layout="wide",
 )
+
+try:
+    verify_db_schema()
+except SchemaVersionError as exc:
+    st.error(f"**Database Schema Version Mismatch — Startup Blocked**\n\n{exc}")
+    st.stop()
+
 inject_styles()
 
 for _key, _val in SESSION_DEFAULTS.items():

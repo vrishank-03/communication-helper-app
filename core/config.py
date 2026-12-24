@@ -45,7 +45,10 @@ DB_HOST = get_config("DB_HOST", "localhost")
 DB_PORT = get_config("DB_PORT", "5432")
 DB_NAME = get_config("DB_NAME", "oll_eval")
 
-DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+DATABASE_URL = get_config(
+    "DATABASE_URL",
+    f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}",
+)
 REDIS_URL = get_config("REDIS_URL", "redis://localhost:6379/0")
 GEMINI_API_KEY = get_config("GEMINI_API_KEY", "")
 

@@ -4,3 +4,5 @@ celery
 redis
 psycopg2-binary
 pandas
+sqlalchemy
+alembic
