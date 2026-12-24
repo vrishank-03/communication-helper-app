@@ -4,18 +4,24 @@ Admin dashboard - password-protected review queue, session records and
 educator talent pool.
 """
 
+from datetime import datetime, timedelta
+import hmac
 import os
 import re
-import hmac
-from datetime import datetime, timedelta
 
-import streamlit as st
 from psycopg2.extras import RealDictCursor
+import streamlit as st
 
+from core.config import (
+    ADMIN_PENDING_PHASES,
+    FAILSAFE_MODEL,
+    LIMIT_WINDOW_DAYS,
+    SECURITY_FLAG_REASON,
+    SYSTEM_FLAG_REASONS,
+)
 from core.database import get_conn
-from core.config import LIMIT_WINDOW_DAYS, SECURITY_FLAG_REASON, ADMIN_PENDING_PHASES
 from core.models import safe_json
-from services.review import ReviewError, NOTE_REQUIRED, resolve_session, resolve_report
+from services.review import NOTE_REQUIRED, ReviewError, resolve_report, resolve_session
 from ui.conversation import render_conversation
 
 # ── Labels ───────────────────────────────────────────────────
@@ -25,7 +31,8 @@ STATUS_LABELS = {
     "NOT_CERTIFIED": "Not certified",
     "ESCALATED": "Pending review",
     "ESCALATED_PLAGIARISM": "Security hold",
-    "REJECTED": "Integrity violation",
+    "ESCALATED_CONDUCT": "Conduct hold",
+    "REJECTED": "Integrity / conduct violation",
     "ERROR": "Processing error",
 }
 IN_PROGRESS = "In progress"
@@ -38,6 +45,15 @@ PILLARS = (
 
 # Review queue categories, in priority order
 QUEUE_KINDS = {
+    "conduct": {
+        "title": "Conduct holds",
+        "badge": ("Conduct hold", "red"),
+        "help": "Automated moderation flagged language or content that may violate professional educator standards. Review the evidence and record a decision note.",
+        "actions": [
+            ("CONDUCT_CLEARED", "Clear hold and allow resubmission", "secondary"),
+            ("CONDUCT_CONFIRMED", "Confirm violation and reject session", "primary"),
+        ],
+    },
     "hold": {
         "title": "Security holds",
         "badge": ("Security hold", "red"),
@@ -68,13 +84,20 @@ QUEUE_KINDS = {
         "actions": [("REOPENED", "Reopen for resubmission", "primary")],
     },
 }
-_PHASE_TO_KIND = {"ESCALATED_PLAGIARISM": "hold", "ESCALATED": "review", "ERROR": "error"}
+_PHASE_TO_KIND = {
+    "ESCALATED_CONDUCT": "conduct",
+    "ESCALATED_PLAGIARISM": "hold",
+    "ESCALATED": "review",
+    "ERROR": "error",
+}
 
 ACTION_LABELS = {
     "CERTIFIED": "Certified",
     "NOT_CERTIFIED": "Not certified",
     "HOLD_CLEARED": "Hold cleared",
     "VIOLATION_CONFIRMED": "Violation confirmed",
+    "CONDUCT_CLEARED": "Conduct hold cleared",
+    "CONDUCT_CONFIRMED": "Conduct violation confirmed",
     "REOPENED": "Reopened for resubmission",
 }
 ACTION_NOTICES = {
@@ -82,6 +105,8 @@ ACTION_NOTICES = {
     "NOT_CERTIFIED": "Session {sid} marked as not certified.",
     "HOLD_CLEARED": "Hold cleared for session {sid}. The educator can now resubmit.",
     "VIOLATION_CONFIRMED": "Violation confirmed. Session {sid} has been closed.",
+    "CONDUCT_CLEARED": "Conduct hold cleared for session {sid}. The educator can now resubmit.",
+    "CONDUCT_CONFIRMED": "Conduct violation confirmed. Session {sid} has been rejected.",
     "REOPENED": "Session {sid} reopened for resubmission.",
 }
 
@@ -95,27 +120,33 @@ def _short_id(sid):
     sid = str(sid or "")
     return sid[:8] if _UUID_RE.match(sid) else sid
 
+
 def _status(phase):
     return STATUS_LABELS.get(phase, IN_PROGRESS)
 
+
 def _badge(label, color):
     return f":{color}-badge[{label}]"
+
 
 def _fmt_dt(value):
     if isinstance(value, datetime):
         return value.strftime("%d %b %Y, %H:%M")
     return str(value)[:16] if value else "-"
 
+
 def _fmt_iso(value):
     try:
-        return datetime.fromisoformat(value).astimezone().strftime("%d %b %Y, %H:%M")
+        return datetime.fromisoformat(str(value)).astimezone().strftime("%d %b %Y, %H:%M")
     except (TypeError, ValueError):
         return "-"
+
 
 def _educator(record):
     ed_id = record.get("educator_id") or "Unknown"
     name = (record.get("educator_name") or "").strip()
     return f"{name} ({ed_id})" if name and name.lower() != ed_id.lower() else ed_id
+
 
 def _score(value):
     try:
@@ -123,16 +154,22 @@ def _score(value):
     except (TypeError, ValueError):
         return None
 
+
 def _latest_scores(conv):
     for entry in reversed(conv):
-        if entry.get("type") in ("round_decision", "video_eval"):
+        if isinstance(entry, dict) and entry.get("type") in ("round_decision", "video_eval"):
             scores = entry.get("scores") or {}
             if any(_score(scores.get(f"{key}_score")) is not None for _, key in PILLARS):
                 return scores
     return {}
 
+
 def _last(conv, etype):
-    return next((e for e in reversed(conv) if e.get("type") == etype), None)
+    return next(
+        (e for e in reversed(conv) if isinstance(e, dict) and e.get("type") == etype),
+        None,
+    )
+
 
 def _scores_line(conv):
     scores = _latest_scores(conv)
@@ -144,6 +181,61 @@ def _scores_line(conv):
     return ", ".join(parts) or "No scores recorded"
 
 
+def _used_fallback_model(conv) -> bool:
+    """Return True if any evaluation step or round decision relied on the fallback AI model."""
+    for entry in conv or []:
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype == "round_decision":
+            if entry.get("_low_confidence") or entry.get("_used_model") == FAILSAFE_MODEL:
+                return True
+            note_blob = f"{entry.get('system_note') or ''} {entry.get('summary') or ''}".lower()
+            if "fallback ai model" in note_blob:
+                return True
+        elif etype == "video_eval":
+            scores = entry.get("scores") or {}
+            if isinstance(scores, dict) and (
+                scores.get("_low_confidence")
+                or scores.get("_used_model") == FAILSAFE_MODEL
+                or scores.get("_transcription_model") == FAILSAFE_MODEL
+            ):
+                return True
+        elif etype == "answer_eval":
+            if entry.get("_low_confidence") or entry.get("_used_model") == FAILSAFE_MODEL:
+                return True
+    return False
+
+
+def _conduct_summary(conv) -> str:
+    flag = _last(conv, "conduct_flag")
+    if not flag:
+        return "Automated moderation flagged this submission for professional conduct review."
+    severity = str(flag.get("severity") or "FLAGGED").upper()
+    cats = [str(c) for c in (flag.get("categories") or []) if c]
+    rationale = (flag.get("rationale") or "").strip()
+    cat_part = f" ({', '.join(cats)})" if cats else ""
+    base = f"Conduct severity: {severity}{cat_part}"
+    return f"{base} — {rationale}" if rationale else f"{base}."
+
+
+def _error_summary(state_data: dict) -> str:
+    last_error = (state_data or {}).get("last_error")
+    if not isinstance(last_error, dict) or not last_error.get("reason"):
+        return "Evaluation failed while processing the latest video."
+    reason = str(last_error.get("reason")).replace("_", " ")
+    attempt = last_error.get("attempt")
+    task_type = last_error.get("task_type")
+    detail = (last_error.get("detail") or "").strip()
+    meta_parts = [reason]
+    if task_type:
+        meta_parts.append(str(task_type).lower())
+    if attempt:
+        meta_parts.append(f"attempt {attempt}")
+    prefix = f"Evaluation failed ({', '.join(meta_parts)})"
+    return f"{prefix}: {detail[:120]}" if detail else f"{prefix}."
+
+
 # ── Access control ───────────────────────────────────────────
 
 def _admin_password():
@@ -153,12 +245,14 @@ def _admin_password():
         pw = None
     return pw or os.getenv("ADMIN_PASSWORD")
 
+
 def _try_admin_unlock():
     pw = _admin_password()
     entered = st.session_state.get("admin_pw_input", "")
     ok = bool(pw) and hmac.compare_digest(entered.encode(), str(pw).encode())
     st.session_state.admin_ok = ok
     st.session_state.admin_pw_failed = not ok
+
 
 def _lock_admin():
     st.session_state.admin_ok = False
@@ -195,7 +289,8 @@ def _load_admin_data():
     for s in sessions:
         conv = safe_json(s.get("conversation"), [])
         s["conversation"] = conv if isinstance(conv, list) else []
-        s["state_data"] = safe_json(s.get("state_data"), {}) or {}
+        sd = safe_json(s.get("state_data"), {})
+        s["state_data"] = sd if isinstance(sd, dict) else {}
         s["flags"] = flags_by_session.get(s["id"], [])
 
     return sessions, flags
@@ -203,22 +298,31 @@ def _load_admin_data():
 
 def _session_item(s):
     kind = _PHASE_TO_KIND[s["phase"]]
-    if kind == "hold":
-        flag = next((f for f in s["flags"] if f["reason"] == SECURITY_FLAG_REASON), None)
+    if kind == "conduct":
+        summary = _conduct_summary(s["conversation"])
+    elif kind == "hold":
+        flag = next(
+            (f for f in s["flags"] if f["reason"] == SECURITY_FLAG_REASON), None
+        )
         match = _SOURCE_RE.search((flag or {}).get("details") or "")
         stage = "follow-up" if s["state_data"].get("active_question") else "initial"
         summary = (
             f"The {stage} video matches a file submitted by educator {match.group(1)} "
             f"(session {_short_id(match.group(2))})."
-            if match else f"The {stage} video matches a file submitted by another educator."
+            if match
+            else f"The {stage} video matches a file submitted by another educator."
         )
     elif kind == "review":
         summary = _scores_line(s["conversation"])
         decision = _last(s["conversation"], "round_decision") or {}
-        if "Fallback AI model" in (decision.get("summary") or ""):
+        system_note = (decision.get("system_note") or "").strip()
+        fallback_used = _used_fallback_model(s["conversation"])
+        if fallback_used:
             summary += ". Scored by the fallback model"
+        if system_note and "fallback ai model" not in system_note.lower():
+            summary += f" · {system_note}"
     else:
-        summary = "Evaluation failed while processing the latest video."
+        summary = _error_summary(s["state_data"])
 
     return {
         "kind": kind,
@@ -247,17 +351,19 @@ def _build_queue(sessions, flags):
         queue[item["kind"]].append(item)
 
     for f in flags:
-        if f["status"] != "OPEN" or f["reason"] == SECURITY_FLAG_REASON:
+        if f["status"] != "OPEN" or f["reason"] in SYSTEM_FLAG_REASONS:
             continue
-        queue["report"].append({
-            "kind": "report",
-            "key": f"report_{f['id']}",
-            "flag": f,
-            "session": by_id.get(f["session_id"]),
-            "record": f,
-            "when": f"Reported {_fmt_dt(f.get('created_at'))}",
-            "summary": f["reason"],
-        })
+        queue["report"].append(
+            {
+                "kind": "report",
+                "key": f"report_{f['id']}",
+                "flag": f,
+                "session": by_id.get(f["session_id"]),
+                "record": f,
+                "when": f"Reported {_fmt_dt(f.get('created_at'))}",
+                "summary": f["reason"],
+            }
+        )
     return queue
 
 
@@ -289,7 +395,9 @@ def _render_resolution(item):
         return
 
     actions = QUEUE_KINDS[kind]["actions"]
-    if any(action in NOTE_REQUIRED for action, _, _ in actions):
+    if all(action in NOTE_REQUIRED for action, _, _ in actions):
+        st.caption("An explanatory note is required for any decision on this hold.")
+    elif any(action in NOTE_REQUIRED for action, _, _ in actions):
         st.caption("A note is required when the outcome is negative for the educator.")
 
     sid = item["session"]["id"]
@@ -304,7 +412,53 @@ def _render_resolution(item):
 
 # ── Session detail ───────────────────────────────────────────
 
-def _render_assessment(conv):
+def _render_assessment(conv, state_data=None):
+    sd = state_data if isinstance(state_data, dict) else {}
+    last_error = sd.get("last_error")
+    if isinstance(last_error, dict) and last_error.get("reason"):
+        st.markdown("**Latest processing error**")
+        err_meta = [f"Reason: `{last_error.get('reason')}`"]
+        if last_error.get("task_type"):
+            err_meta.append(f"Stage: `{last_error.get('task_type')}`")
+        if last_error.get("attempt"):
+            err_meta.append(f"Attempt: `{last_error.get('attempt')}`")
+        if last_error.get("at"):
+            err_meta.append(f"Recorded: {_fmt_iso(last_error.get('at'))}")
+        err_text = "  ·  ".join(err_meta)
+        if last_error.get("detail"):
+            err_text += f"\n\n{last_error.get('detail')}"
+        st.error(err_text)
+
+    conduct_flags = [
+        e for e in conv if isinstance(e, dict) and e.get("type") == "conduct_flag"
+    ]
+    if conduct_flags:
+        st.markdown("**Conduct moderation flags**")
+        for cf in conduct_flags:
+            sev = str(cf.get("severity") or "FLAGGED").upper()
+            cats = [str(c) for c in (cf.get("categories") or []) if c]
+            cat_str = f" ({', '.join(cats)})" if cats else ""
+            rat = (cf.get("rationale") or "").strip()
+            msg = f"**Severity: {sev}{cat_str}**" + (f"\n\n{rat}" if rat else "")
+            with st.container(border=True):
+                st.error(msg)
+                ev_raw = cf.get("evidence")
+                ev_list = (
+                    [ev_raw.strip()]
+                    if isinstance(ev_raw, str) and ev_raw.strip()
+                    else [str(x).strip() for x in (ev_raw or []) if str(x).strip()]
+                )
+                if ev_list:
+                    st.caption("Verbatim evidence excerpts:")
+                    for excerpt in ev_list:
+                        st.code(excerpt, language=None)
+
+    if _used_fallback_model(conv):
+        st.warning(
+            "Scored by the fallback AI model during evaluation. "
+            "Verify the transcripts and pillar scores before certifying."
+        )
+
     scores = _latest_scores(conv)
     if not scores:
         st.info("No evaluation scores have been recorded for this session yet.")
@@ -318,12 +472,19 @@ def _render_assessment(conv):
                     st.caption(scores[f"{key}_reasoning"])
 
     decision = _last(conv, "round_decision")
-    if decision and decision.get("summary"):
-        st.markdown("**Outcome summary**")
-        st.write(decision["summary"])
+    if decision:
+        sys_note = (decision.get("system_note") or "").strip()
+        if sys_note:
+            st.markdown("**System note**")
+            st.warning(sys_note)
+        if decision.get("summary"):
+            st.markdown("**Outcome summary**")
+            st.write(decision["summary"])
         if decision.get("improvement_areas"):
             st.markdown("**Improvement areas**")
             st.write(decision["improvement_areas"])
+        if decision.get("_used_model"):
+            st.caption(f"Round decision model: `{decision['_used_model']}`")
 
     video = _last(conv, "video_eval")
     if video:
@@ -335,22 +496,29 @@ def _render_assessment(conv):
             f"{v.get('wpm', 0)} words per minute  ·  Content: {content}"
         )
         if v.get("_auto_gated"):
-            st.warning(f"Automatically gated: {v.get('_gate_reason') or 'content did not meet minimum criteria.'}")
+            st.warning(
+                f"Automatically gated: {v.get('_gate_reason') or 'content did not meet minimum criteria.'}"
+            )
         if v.get("_low_confidence"):
-            st.warning("Scored by the fallback model. Verify the scores before relying on them.")
+            st.warning("Initial video scored by the fallback model. Verify the scores before relying on them.")
 
-    answers = [e for e in conv if e.get("type") == "answer_eval"]
+    answers = [e for e in conv if isinstance(e, dict) and e.get("type") == "answer_eval"]
     if answers:
         st.markdown("**Follow-up responses**")
         for a in answers:
             quality = "Satisfactory" if a.get("quality") == "SATISFACTORY" else "Insufficient"
-            gated = " (automatically gated)" if a.get("_auto_gated") else ""
+            flags_list = []
+            if a.get("_auto_gated"):
+                flags_list.append("automatically gated")
+            if a.get("_low_confidence"):
+                flags_list.append("scored by fallback model")
+            flag_suffix = f" ({', '.join(flags_list)})" if flags_list else ""
             st.markdown(
                 f"- Follow-up {a.get('index', '')}: **{quality}**, "
-                f"{a.get('score', '-')}/10{gated}. {a.get('assessment', '')}"
+                f"{a.get('score', '-')}/10{flag_suffix}. {a.get('assessment', '')}"
             )
 
-    reviews = [e for e in conv if e.get("type") == "admin_review"]
+    reviews = [e for e in conv if isinstance(e, dict) and e.get("type") == "admin_review"]
     if reviews:
         st.markdown("**Review history**")
         for r in reviews:
@@ -368,7 +536,11 @@ def _render_report(flag):
         st.caption(f"{status}  ·  Reported {_fmt_dt(flag.get('created_at'))}")
         if flag.get("resolution_note"):
             st.caption(f"Resolution: {flag['resolution_note']}")
-        shots = [p for p in (flag.get("screenshot_1"), flag.get("screenshot_2")) if p and os.path.exists(p)]
+        shots = [
+            p
+            for p in (flag.get("screenshot_1"), flag.get("screenshot_2"))
+            if p and os.path.exists(p)
+        ]
         if shots:
             st.image(shots, width=320)
 
@@ -379,16 +551,16 @@ def _render_session_detail(s):
         f"Session {s['id']}  ·  Started {_fmt_dt(s.get('created_at'))}  ·  "
         f"Status: {_status(s['phase'])}"
     )
-    reports = [f for f in s["flags"] if f["reason"] != SECURITY_FLAG_REASON]
+    reports = [f for f in s["flags"] if f["reason"] not in SYSTEM_FLAG_REASONS]
 
     tab_assess, tab_conv, tab_reports = st.tabs(
         ["Assessment", "Conversation", f"Reports ({len(reports)})"]
     )
     with tab_assess:
-        _render_assessment(conv)
+        _render_assessment(conv, s.get("state_data"))
     with tab_conv:
         if conv:
-            render_conversation(conv)
+            render_conversation(conv, include_internal=True)
         else:
             st.info("No conversation recorded.")
     with tab_reports:
@@ -405,7 +577,7 @@ def _review_dialog(item):
     st.markdown(f"### {_educator(item['record'])}")
     st.caption(cfg["help"])
 
-    if item["kind"] == "hold":
+    if item["kind"] in ("hold", "conduct"):
         st.error(item["summary"])
     elif item["kind"] == "report":
         _render_report(item["flag"])
@@ -438,7 +610,9 @@ def _render_queue(queue):
                 info, action = st.columns([5, 1], vertical_alignment="center")
                 with info:
                     st.markdown(f"{_badge(*cfg['badge'])} **{_educator(item['record'])}**")
-                    st.caption(f"Session {_short_id(session_id)}  ·  {item['when']}  ·  {item['summary']}")
+                    st.caption(
+                        f"Session {_short_id(session_id)}  ·  {item['when']}  ·  {item['summary']}"
+                    )
                 if action.button("Review", key=f"open_{item['key']}", type="primary", width="stretch"):
                     _review_dialog(item)
 
@@ -449,14 +623,22 @@ def _render_sessions(sessions):
     picked = f_status.multiselect(
         "Status", status_options, placeholder="All statuses", key="admin_status_filter"
     )
-    query = f_query.text_input(
-        "Search", placeholder="Educator ID, name or session ID", key="admin_name_filter"
-    ).strip().lower()
+    query = (
+        f_query.text_input(
+            "Search", placeholder="Educator ID, name or session ID", key="admin_name_filter"
+        )
+        .strip()
+        .lower()
+    )
 
     view = [
-        s for s in sessions
+        s
+        for s in sessions
         if (not picked or _status(s["phase"]) in picked)
-        and (not query or query in f"{s.get('educator_id')} {s.get('educator_name')} {s['id']}".lower())
+        and (
+            not query
+            or query in f"{s.get('educator_id')} {s.get('educator_name')} {s['id']}".lower()
+        )
     ]
     if not view:
         st.info("No sessions match these filters.")
@@ -465,17 +647,23 @@ def _render_sessions(sessions):
     rows = []
     for s in view:
         scores = _latest_scores(s["conversation"])
-        rows.append({
-            "Started": s.get("created_at"),
-            "Educator": s.get("educator_id") or "Unknown",
-            "Name": s.get("educator_name") or "",
-            "Status": _status(s["phase"]),
-            "Pedagogy": _score(scores.get("pedagogy_score")),
-            "Technical": _score(scores.get("tech_accuracy_score")),
-            "Communication": _score(scores.get("communication_score")),
-            "Videos": sum(1 for e in s["conversation"] if e.get("type") == "answer"),
-            "Session": _short_id(s["id"]),
-        })
+        rows.append(
+            {
+                "Started": s.get("created_at"),
+                "Educator": s.get("educator_id") or "Unknown",
+                "Name": s.get("educator_name") or "",
+                "Status": _status(s["phase"]),
+                "Pedagogy": _score(scores.get("pedagogy_score")),
+                "Technical": _score(scores.get("tech_accuracy_score")),
+                "Communication": _score(scores.get("communication_score")),
+                "Videos": sum(
+                    1
+                    for e in s["conversation"]
+                    if isinstance(e, dict) and e.get("type") == "answer"
+                ),
+                "Session": _short_id(s["id"]),
+            }
+        )
 
     score_col = st.column_config.NumberColumn(format="%d/10")
     event = st.dataframe(
@@ -484,7 +672,6 @@ def _render_sessions(sessions):
         width="stretch",
         on_select="rerun",
         selection_mode="single-row",
-        # New key per filter combination so a stale row selection never points at a different session
         key=f"admin_sessions_{abs(hash((tuple(picked), query)))}",
         column_config={
             "Started": st.column_config.DatetimeColumn(format="DD MMM YYYY, HH:mm"),
@@ -504,7 +691,12 @@ def _render_sessions(sessions):
         head, action = st.columns([4, 1], vertical_alignment="center")
         head.markdown(f"#### {_educator(s)}")
         if s["phase"] in ADMIN_PENDING_PHASES:
-            if action.button("Open case review", key=f"open_table_{s['id']}", type="primary", width="stretch"):
+            if action.button(
+                "Open case review",
+                key=f"open_table_{s['id']}",
+                type="primary",
+                width="stretch",
+            ):
                 _review_dialog(_session_item(s))
         _render_session_detail(s)
 
@@ -515,6 +707,7 @@ _POOL_GROUPS = (
     ("Engaging teachers", "Pedagogy 8 or above, no pillar below 5."),
     ("Needs coaching", "At least one pillar below 5."),
 )
+
 
 def _render_talent_pool(sessions):
     st.caption("Based on each educator's most recent completed evaluation.")
@@ -543,13 +736,17 @@ def _render_talent_pool(sessions):
                 groups["Subject experts"].append(s)
             if p >= 8:
                 groups["Engaging teachers"].append(s)
-        rows.append({
-            "Educator": s.get("educator_id"),
-            "Name": s.get("educator_name") or "",
-            "Pedagogy": p, "Technical": t, "Communication": c,
-            "Latest outcome": _status(s["phase"]),
-            "Assessed": s.get("created_at"),
-        })
+        rows.append(
+            {
+                "Educator": s.get("educator_id"),
+                "Name": s.get("educator_name") or "",
+                "Pedagogy": p,
+                "Technical": t,
+                "Communication": c,
+                "Latest outcome": _status(s["phase"]),
+                "Assessed": s.get("created_at"),
+            }
+        )
 
     cols = st.columns(len(_POOL_GROUPS))
     for col, (title, desc) in zip(cols, _POOL_GROUPS):
@@ -586,7 +783,9 @@ def _render_login():
             st.markdown("#### Administrator access")
             st.caption("Enter the admin password to open the dashboard.")
             st.text_input("Password", type="password", key="admin_pw_input")
-            st.form_submit_button("Unlock", on_click=_try_admin_unlock, type="primary", width="stretch")
+            st.form_submit_button(
+                "Unlock", on_click=_try_admin_unlock, type="primary", width="stretch"
+            )
         if st.session_state.get("admin_pw_failed"):
             st.error("Incorrect password.")
 
@@ -620,7 +819,11 @@ def render_admin_dashboard():
     m1.metric("Total sessions", len(sessions), border=True)
     m2.metric(
         f"Last {LIMIT_WINDOW_DAYS} days",
-        sum(1 for s in sessions if isinstance(s.get("created_at"), datetime) and s["created_at"] >= week_ago),
+        sum(
+            1
+            for s in sessions
+            if isinstance(s.get("created_at"), datetime) and s["created_at"] >= week_ago
+        ),
         border=True,
     )
     m3.metric("Certified", statuses.count("Certified"), border=True)

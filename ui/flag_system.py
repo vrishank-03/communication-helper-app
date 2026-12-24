@@ -8,7 +8,7 @@ import uuid
 import streamlit as st
 
 from core.database import get_conn
-from core.config import SECURITY_FLAG_REASON
+from core.config import SYSTEM_FLAG_REASONS
 
 _APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _FLAG_DIR = os.path.join(_APP_DIR, "data", "flag_attachments")
@@ -21,9 +21,9 @@ def _load_reports(sid):
             cur.execute(
                 "SELECT reason, status, resolution_note, created_at "
                 "FROM evaluation_flags "
-                "WHERE session_id = %s AND reason <> %s "
+                "WHERE session_id = %s AND NOT (reason = ANY(%s)) "
                 "ORDER BY created_at",
-                (sid, SECURITY_FLAG_REASON),
+                (sid, list(SYSTEM_FLAG_REASONS)),
             )
             return cur.fetchall()
 

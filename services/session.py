@@ -26,6 +26,9 @@ def hydrate_from_row(row: dict):
     st.session_state.conversation = safe_json(row.get("conversation"), [])
 
     sd = safe_json(row.get("state_data"), {})
+    if not isinstance(sd, dict):
+        sd = {}
+    st.session_state.state_data = sd
     st.session_state.active_question = sd.get("active_question")
     st.session_state.active_q_index = int(sd.get("active_q_index", 0))
 

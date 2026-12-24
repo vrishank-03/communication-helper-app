@@ -7,8 +7,8 @@ from psycopg2.extras import RealDictCursor
 from core.database import get_conn
 from core.config import LIMIT_WINDOW_DAYS, COMPLETED_PHASES, logger
 
-# Sessions in these phases are finished; the educator may start a new one
-TERMINAL_PHASES = set(COMPLETED_PHASES) | {"ERROR"}
+# Sessions in these phases are finished; the educator is not permanently trapped on them
+TERMINAL_PHASES = set(COMPLETED_PHASES) | {"ESCALATED_CONDUCT", "ERROR"}
 
 def ensure_educator(educator_id: str, name: str):
     """Upsert an educator record. Returns the educator_id."""
@@ -32,6 +32,7 @@ def get_weekly_evaluations(educator_id: str) -> int:
                 "SELECT COUNT(*) FROM evaluation_sessions "
                 "WHERE educator_id = %s "
                 "AND phase = ANY(%s) "
+                "AND NOT COALESCE(excluded_from_limit, FALSE) "
                 "AND created_at >= CURRENT_TIMESTAMP - make_interval(days => %s)",
                 (educator_id, list(COMPLETED_PHASES), LIMIT_WINDOW_DAYS),
             )

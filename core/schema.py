@@ -227,3 +227,75 @@ admin_claims = sa.Table(
     ),
     sa.PrimaryKeyConstraint("item_key", name="admin_claims_pkey"),
 )
+
+# 8. Leased background video-processing jobs (prevents C4 duplicate/stale worker races)
+processing_jobs = sa.Table(
+    "processing_jobs",
+    metadata,
+    sa.Column("id", sa.Text(), nullable=False),
+    sa.Column("session_id", sa.Text(), nullable=False),
+    sa.Column("task_type", sa.Text(), nullable=False),
+    sa.Column(
+        "round_number",
+        sa.Integer(),
+        nullable=False,
+        server_default=sa.text("1"),
+    ),
+    sa.Column(
+        "question_index",
+        sa.Integer(),
+        nullable=False,
+        server_default=sa.text("0"),
+    ),
+    sa.Column(
+        "status",
+        sa.Text(),
+        nullable=False,
+        server_default=sa.text("'QUEUED'::text"),
+    ),
+    sa.Column("idempotency_key", sa.Text(), nullable=False),
+    sa.Column("lease_owner", sa.Text(), nullable=True),
+    sa.Column("lease_expires_at", sa.DateTime(timezone=False), nullable=True),
+    sa.Column(
+        "attempt",
+        sa.Integer(),
+        nullable=False,
+        server_default=sa.text("1"),
+    ),
+    sa.Column("error_kind", sa.Text(), nullable=True),
+    sa.Column("error_detail", sa.Text(), nullable=True),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=False),
+        nullable=True,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.Column("started_at", sa.DateTime(timezone=False), nullable=True),
+    sa.Column("finished_at", sa.DateTime(timezone=False), nullable=True),
+    sa.Column(
+        "updated_at",
+        sa.DateTime(timezone=False),
+        nullable=True,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.PrimaryKeyConstraint("id", name="processing_jobs_pkey"),
+    sa.UniqueConstraint(
+        "idempotency_key",
+        name="processing_jobs_idempotency_key_key",
+    ),
+    sa.ForeignKeyConstraint(
+        ["session_id"],
+        ["evaluation_sessions.id"],
+        name="processing_jobs_session_id_fkey",
+    ),
+    sa.Index("ix_processing_jobs_session_status", "session_id", "status"),
+    sa.Index(
+        "uq_processing_jobs_active_session_task",
+        "session_id",
+        "task_type",
+        unique=True,
+        postgresql_where=sa.text(
+            "status = ANY (ARRAY['QUEUED'::text, 'RUNNING'::text])"
+        ),
+    ),
+)

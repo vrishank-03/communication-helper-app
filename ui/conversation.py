@@ -1,7 +1,11 @@
 """
 Render the evaluation conversation as structured UI cards.
 
-This is what the EDUCATOR sees — no internal scores, no audit metadata.
+- Educator Portal passes `include_internal=False` so internal moderation
+  evidence and scores remain withheld from educators.
+- Admin Dashboard (and direct `render_conversation(conv)` calls) render
+  `conduct_flag` evidence cards so reviewers can inspect severity, categories,
+  rationale, and verbatim excerpts.
 """
 
 import re
@@ -12,11 +16,28 @@ import streamlit as st
 _SYSTEM_NOTE_RE = re.compile(r"\s*\(System Note:.*?\)\s*$", re.S)
 
 
-def render_conversation(conversation=None):
-    """Render the full conversation as educator-facing coaching cards."""
-    entries = conversation if conversation is not None else st.session_state.get("conversation", [])
+def _normalize_evidence(raw_evidence) -> list[str]:
+    if not raw_evidence:
+        return []
+    if isinstance(raw_evidence, str):
+        cleaned = raw_evidence.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw_evidence, (list, tuple)):
+        return [str(item).strip() for item in raw_evidence if str(item).strip()]
+    return []
+
+
+def render_conversation(conversation=None, *, include_internal: bool = True):
+    """Render the conversation as structured coaching and review cards."""
+    entries = (
+        conversation
+        if conversation is not None
+        else st.session_state.get("conversation", [])
+    )
 
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         t = entry.get("type")
 
         if t == "scenario":
@@ -99,6 +120,25 @@ def render_conversation(conversation=None):
                 with st.expander("View Transcript"):
                     st.text(entry["transcript"])
 
+        elif t == "conduct_flag":
+            if not include_internal:
+                continue
+            severity = str(entry.get("severity") or "FLAGGED").upper()
+            categories = [str(c) for c in (entry.get("categories") or []) if c]
+            rationale = (entry.get("rationale") or "").strip()
+            evidence_items = _normalize_evidence(entry.get("evidence"))
+
+            cat_text = f" ({', '.join(categories)})" if categories else ""
+            header = f"**Conduct Flag — Severity: {severity}{cat_text}**"
+            body = f"{header}\n\n{rationale}" if rationale else header
+
+            with st.container(border=True):
+                st.error(body)
+                if evidence_items:
+                    st.caption("Verbatim evidence excerpts:")
+                    for excerpt in evidence_items:
+                        st.code(excerpt, language=None)
+
         elif t == "round_decision":
             dec = entry.get("decision")
             summary = _SYSTEM_NOTE_RE.sub("", entry.get("summary") or "").strip()
@@ -131,6 +171,14 @@ _REVIEW_MESSAGES = {
     ),
     "VIOLATION_CONFIRMED": (
         "This session was closed following a submission integrity review.",
+        st.error,
+    ),
+    "CONDUCT_CLEARED": (
+        "Review complete. The conduct hold on your session has been lifted. Please record and submit an original response to continue.",
+        st.info,
+    ),
+    "CONDUCT_CONFIRMED": (
+        "This session was closed following a professional conduct review.",
         st.error,
     ),
     "REOPENED": (

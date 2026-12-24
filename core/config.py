@@ -96,6 +96,10 @@ UPLOAD_MAX_WAIT_S = 300              # max time to wait for Google to finish pro
 DEFERRED_RETRY_SCHEDULE = (60, 180, 420, 900, 1200)
 EDUCATOR_SELF_RETRY_LIMIT = 3        # "Retry evaluation" clicks allowed per session
 PROCESSING_STALE_SECONDS = 600       # RUNNING/QUEUED longer than this = stuck
+JOB_QUEUE_LEASE_SECONDS = 120        # lease window for a QUEUED job awaiting a worker
+JOB_RUNNING_LEASE_SECONDS = 90       # rolling worker lease TTL, renewed via heartbeat
+JOB_HEARTBEAT_SECONDS = 25           # worker lease renewal interval while alive
+JOB_MAX_LEASE_RECOVERIES = 1         # automatic crash-recovery re-queues per submission
 RETAINED_VIDEO_DIR = BASE_DIR / "data" / "retained_videos"
 
 # ── Content Types ────────────────────────────────────────────
@@ -115,7 +119,7 @@ CONDUCT_FLAG_REASON = "CONDUCT_FLAG"
 SYSTEM_FLAG_REASONS = (SECURITY_FLAG_REASON, CONDUCT_FLAG_REASON)
 
 # Finished attempts (count towards the weekly limit)
-COMPLETED_PHASES = ("CERTIFIED", "ESCALATED", "NOT_CERTIFIED", "REJECTED")
+COMPLETED_PHASES = ("CERTIFIED", "ESCALATED", "ESCALATED_CONDUCT", "NOT_CERTIFIED", "REJECTED")
 
 # Phases that need an admin before the educator can move on
 ADMIN_PENDING_PHASES = ("ESCALATED", "ESCALATED_PLAGIARISM", "ESCALATED_CONDUCT", "ERROR")

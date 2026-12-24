@@ -4,33 +4,49 @@ Streamlit entry-point.
 Handles page routing using URL parameters to separate the Educator Portal and Admin Dashboard.
 """
 
-import os
 import json
 import time
+
 import streamlit as st
 
-from core.database import SchemaVersionError, verify_db_schema
 from core.config import WEEKLY_EVAL_LIMIT
+from core.database import SchemaVersionError, verify_db_schema
 from core.models import SESSION_DEFAULTS
-
-from services.auth import ensure_educator, get_weekly_evaluations, find_active_session
+from services.auth import ensure_educator, find_active_session, get_weekly_evaluations
+from services.jobs import (
+    ActiveJobLeaseError,
+    enqueue_retry_submission,
+    get_active_job,
+    has_active_job_lease,
+    infer_task_type,
+    recover_expired_leases,
+)
 from services.scenario import generate_scenario
-from services.submission import submit_video
-from services.session import hydrate_from_row, sync_from_db, create_session, reset_session
-
-from ui.styles import inject_styles
+from services.session import create_session, hydrate_from_row, reset_session, sync_from_db
+from services.submission import revert_submission, submit_video
+from ui.admin import render_admin_dashboard
 from ui.conversation import render_conversation
 from ui.flag_system import render_flag_system
-from ui.admin import render_admin_dashboard
-
+from ui.styles import inject_styles
 from worker.task import process_video_submission
+
+
+def _return_to_portal_home():
+    """Detach from a finished/held session so the educator can return to the portal start screen."""
+    ed_id = st.session_state.get("educator_id")
+    ed_name = st.session_state.get("educator_name")
+    reset_session()
+    st.session_state.educator_id = ed_id
+    st.session_state.educator_name = ed_name
+    st.session_state.phase = "NOT_STARTED" if ed_id else "LOGIN"
+
 
 # ═════════════════════════════════════════════════════════════
 # INITIALIZATION
 # ═════════════════════════════════════════════════════════════
 st.set_page_config(
     page_title="OLL Evaluation System",
-    page_icon="assets/oll_favicon.png", # Using your specific asset
+    page_icon="assets/oll_favicon.png",  # Using your specific asset
     layout="wide",
 )
 
@@ -106,17 +122,27 @@ elif phase == "NOT_STARTED":
 
     if st.button("Start Assessment"):
         if weekly_count >= WEEKLY_EVAL_LIMIT:
-            st.error(f"You have reached your limit of {WEEKLY_EVAL_LIMIT} evaluation attempts for this week.")
+            st.error(
+                f"You have reached your limit of {WEEKLY_EVAL_LIMIT} evaluation attempts for this week."
+            )
         else:
             with st.spinner("Generating a unique classroom scenario for you..."):
                 scenario = generate_scenario()
 
-            create_session(st.session_state.educator_id, st.session_state.educator_name, scenario)
+            create_session(
+                st.session_state.educator_id,
+                st.session_state.educator_name,
+                scenario,
+            )
             st.rerun()
 
 elif phase in ("AWAITING_VIDEO", "FOLLOW_UP"):
-    render_conversation()
+    render_conversation(include_internal=False)
     st.markdown("**Record a 1-3 minute video addressing the prompt above.**")
+
+    live_lease = has_active_job_lease(st.session_state.session_id)
+    if live_lease:
+        st.info("A video submission is already being processed for this session.")
 
     upload_box = st.empty()
     with upload_box.container():
@@ -125,19 +151,28 @@ elif phase in ("AWAITING_VIDEO", "FOLLOW_UP"):
             type=["mp4", "mov", "webm"],
             key=f"vid_up_{st.session_state.round_number}_{st.session_state.active_q_index}",
         )
-        submitted = st.button("Submit Video", disabled=st.session_state.get("submission_in_progress", False))
+        submitted = st.button(
+            "Submit Video",
+            disabled=st.session_state.get("submission_in_progress", False) or live_lease,
+        )
 
-    if uploaded and submitted:
+    if uploaded and submitted and not live_lease:
         st.session_state.submission_in_progress = True
-        task_type = "INITIAL" if phase == "AWAITING_VIDEO" else "FOLLOW_UP"
+        task_type = infer_task_type(
+            st.session_state.conversation,
+            st.session_state.get("state_data"),
+            st.session_state.round_number,
+        )
+        job_id = None
         try:
             with st.spinner("Uploading and securely saving your video..."):
-                tmp_path = submit_video(
+                tmp_path, job_id = submit_video(
                     uploaded,
                     st.session_state.session_id,
                     st.session_state.educator_id,
                     task_type,
                     st.session_state.conversation,
+                    return_job=True,
                 )
 
             upload_box.empty()
@@ -147,17 +182,24 @@ elif phase in ("AWAITING_VIDEO", "FOLLOW_UP"):
                 session_id=st.session_state.session_id,
                 file_path=tmp_path,
                 task_type=task_type,
+                job_id=job_id,
             )
             st.success("Success. Your video is now being reviewed by the system.")
             time.sleep(0.5)
             st.rerun()
 
+        except ActiveJobLeaseError as exc:
+            st.warning(str(exc))
+            sync_from_db(force=True)
+            st.rerun()
         except ValueError as exc:
             st.error(str(exc))
-        except Exception as exc:
-            from services.submission import revert_submission
-            revert_submission(st.session_state.session_id)
-            st.error("Network connection issue detected. Please click 'Submit Video' again. Your work is saved.")
+            sync_from_db(force=True)
+        except Exception:
+            revert_submission(st.session_state.session_id, cancel_job_id=job_id)
+            st.error(
+                "Network connection issue detected. Please click 'Submit Video' again. Your work is saved."
+            )
             time.sleep(2)
             sync_from_db(force=True)
             st.rerun()
@@ -165,94 +207,171 @@ elif phase in ("AWAITING_VIDEO", "FOLLOW_UP"):
             st.session_state.submission_in_progress = False
 
 elif phase == "PROCESSING_VIDEO":
-    st.info("Your video has been submitted and is currently being evaluated. You may leave this page; your progress is saved.")
-    render_conversation()
+    st.info(
+        "Your video has been submitted and is currently being evaluated. "
+        "You may leave this page; your progress is saved."
+    )
+    render_conversation(include_internal=False)
 
     @st.fragment(run_every=3)
     def _poll():
         from core.database import get_conn as _gc
+
+        sid = st.session_state.session_id
+        if not sid:
+            return
+
+        # Automatically recover a crashed worker's expired lease (once) or clear dead leases
+        recover_expired_leases(sid)
+
         with _gc() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT phase, conversation, state_data, "
                     "EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - updated_at)) "
                     "FROM evaluation_sessions WHERE id = %s",
-                    (st.session_state.session_id,),
+                    (sid,),
                 )
                 row = cur.fetchone()
+            active_job = get_active_job(sid, conn=conn)
 
-        if not row: return
+        if not row:
+            return
 
         if row[0] != "PROCESSING_VIDEO":
             st.session_state.phase = row[0]
             conv = row[1]
             if isinstance(conv, str):
-                try: conv = json.loads(conv)
-                except Exception: conv = []
+                try:
+                    conv = json.loads(conv)
+                except Exception:
+                    conv = []
             st.session_state.conversation = conv if isinstance(conv, list) else []
 
             sd = row[2]
             if isinstance(sd, str):
-                try: sd = json.loads(sd)
-                except Exception: sd = {}
-            if not isinstance(sd, dict): sd = {}
-                
+                try:
+                    sd = json.loads(sd)
+                except Exception:
+                    sd = {}
+            if not isinstance(sd, dict):
+                sd = {}
+
+            st.session_state.state_data = sd
             st.session_state.active_question = sd.get("active_question")
             st.session_state.active_q_index = int(sd.get("active_q_index", 0))
             st.rerun()
 
         elapsed_seconds = float(row[3] or 0)
-        if elapsed_seconds > 360:
+
+        # Only allow resetting once NO active worker lease is running (fixes C4 360s vs 900s race)
+        if active_job is not None:
+            if elapsed_seconds > 180:
+                st.caption(
+                    "Evaluation worker is still actively processing your video. "
+                    "Reset stays locked until the active worker lease finishes."
+                )
+        elif elapsed_seconds > 15:
             st.markdown("---")
             st.warning(
-                "The evaluation worker has exceeded normal processing time. "
-                "The job may have experienced an upstream timeout. You can continue waiting or retry your submission safely."
+                "No active evaluation worker lease is running for this submission. "
+                "The background job lease has expired; you may safely reset your submission and try again."
             )
             if st.button("Reset Submission and Try Again"):
-                from services.submission import revert_submission
-                revert_submission(st.session_state.session_id)
+                try:
+                    revert_submission(sid)
+                except ActiveJobLeaseError as exc:
+                    st.warning(str(exc))
                 sync_from_db(force=True)
                 st.rerun()
+
     _poll()
 
 elif phase == "CERTIFIED":
     st.success("Evaluation completed. You have passed the certification standard.")
-    render_conversation()
+    render_conversation(include_internal=False)
     render_flag_system()
 
 elif phase == "ESCALATED":
-    st.warning("Evaluation concluded. Your session requires manual review by a Master Trainer to finalize certification.")
-    render_conversation()
+    st.warning(
+        "Evaluation concluded. Your session requires manual review by a Master Trainer to finalize certification."
+    )
+    render_conversation(include_internal=False)
     render_flag_system()
+
+elif phase == "NOT_CERTIFIED":
+    st.warning("Evaluation concluded. A Master Trainer has marked this session as not certified.")
+    render_conversation(include_internal=False)
+    render_flag_system()
+    if st.button("Return to Portal"):
+        _return_to_portal_home()
+        st.rerun()
 
 elif phase == "ESCALATED_PLAGIARISM":
     st.error("Security Hold: Integrity Violation Detected")
-    st.markdown("Your submission has been flagged for using a video file previously submitted by another user. This session is locked pending administrative review.")
+    st.markdown(
+        "Your submission has been flagged for using a video file previously submitted by another user. "
+        "This session is locked pending administrative review."
+    )
 
 elif phase == "ESCALATED_CONDUCT":
     st.error("Session Hold: Professional Conduct Review")
-    st.markdown("Your submission has been flagged by our automated moderation system for language or content that may violate our professional educator standards. A Master Trainer will review this session manually.")
+    st.markdown(
+        "Your submission has been flagged by our automated moderation system for language or content "
+        "that may violate our professional educator standards. A Master Trainer will review this session manually."
+    )
     st.info("Transcript withheld pending review.")
+    render_flag_system()
+    if st.button("Return to Portal"):
+        _return_to_portal_home()
+        st.rerun()
+
+elif phase == "REJECTED":
+    st.error("Session Closed: Policy or Integrity Violation Confirmed")
+    st.markdown(
+        "A Master Trainer reviewed this session and confirmed a policy or integrity violation. "
+        "This evaluation session has been permanently closed."
+    )
+    reviews = [
+        e
+        for e in (st.session_state.get("conversation") or [])
+        if isinstance(e, dict) and e.get("type") == "admin_review"
+    ]
+    if reviews:
+        render_conversation(reviews, include_internal=False)
+    if st.button("Return to Portal"):
+        _return_to_portal_home()
+        st.rerun()
 
 elif phase == "ERROR":
     st.error("Upstream Network Timeout: All AI models are temporarily overloaded.")
-    st.markdown("Your video is safely stored. You do not need to re-record it. Click below to re-queue your video for processing.")
-    
+    st.markdown(
+        "Your video is safely stored. You do not need to re-record it. "
+        "Click below to re-queue your video for processing."
+    )
+
+    live_lease = has_active_job_lease(st.session_state.session_id)
+    if live_lease:
+        st.info("A retry job is already active for this session. Refreshing status...")
+
     col1, col2 = st.columns(2)
     with col1:
-        if st.button("Retry Processing (Use same video)"):
-            st.session_state.phase = "PROCESSING_VIDEO"
-            # Re-triggering the task without re-uploading requires the worker script to handle the retained video path
-            from worker.task import process_video_submission
-            process_video_submission.delay(
-                session_id=st.session_state.session_id,
-                file_path=None, # Signal worker to use retained video
-                task_type="INITIAL" if st.session_state.round_number == 1 else "FOLLOW_UP"
-            )
-            st.rerun()
+        if st.button("Retry Processing (Use same video)", disabled=live_lease):
+            try:
+                enqueue_retry_submission(st.session_state.session_id)
+                sync_from_db(force=True)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Could not queue retry right now. Please try again in a moment.")
+                sync_from_db(force=True)
     with col2:
-        if st.button("Start Fresh (Upload new video)"):
-            from services.submission import revert_submission
-            revert_submission(st.session_state.session_id)
-            sync_from_db(force=True)
-            st.rerun()
+        if st.button("Start Fresh (Upload new video)", disabled=live_lease):
+            try:
+                revert_submission(st.session_state.session_id)
+                sync_from_db(force=True)
+                st.rerun()
+            except ActiveJobLeaseError as exc:
+                st.warning(str(exc))
+                sync_from_db(force=True)

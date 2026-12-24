@@ -38,6 +38,9 @@ celery_app = Celery(
 celery_app.conf.update(
     broker_connection_retry_on_startup=True,
     broker_transport_options={"visibility_timeout": 7200},
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
 )
 
 # ── API Key ──────────────────────────────────────────────────
