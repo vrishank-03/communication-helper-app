@@ -191,29 +191,113 @@ processing_events = sa.Table(
     sa.PrimaryKeyConstraint("id", name="processing_events_pkey"),
 )
 
-# 6. Admin audit trail
+# 6. Named administrator accounts (Phase 0.3)
+admins = sa.Table(
+    "admins",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
+    sa.Column("name", sa.Text(), nullable=False),
+    sa.Column("email", sa.Text(), nullable=False),
+    sa.Column("password_hash", sa.Text(), nullable=False),
+    sa.Column(
+        "role",
+        sa.Text(),
+        nullable=False,
+        server_default=sa.text("'REVIEWER'::text"),
+    ),
+    sa.Column(
+        "status",
+        sa.Text(),
+        nullable=False,
+        server_default=sa.text("'ACTIVE'::text"),
+    ),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
+    sa.PrimaryKeyConstraint("id", name="admins_pkey"),
+    sa.UniqueConstraint("email", name="admins_email_key"),
+    sa.CheckConstraint(
+        "role IN ('REVIEWER', 'SENIOR_REVIEWER', 'CONTENT_EDITOR', 'SUPERADMIN')",
+        name="ck_admins_role",
+    ),
+    sa.CheckConstraint(
+        "status IN ('ACTIVE', 'DISABLED')",
+        name="ck_admins_status",
+    ),
+)
+
+# 7. Authenticated login sessions for admins & educators (Phase 0.3 / 0.4)
+auth_sessions = sa.Table(
+    "auth_sessions",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
+    sa.Column("subject_type", sa.Text(), nullable=False),
+    sa.Column("subject_id", sa.Text(), nullable=False),
+    sa.Column("token_hash", sa.Text(), nullable=False),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("ip", sa.Text(), nullable=True),
+    sa.Column("user_agent", sa.Text(), nullable=True),
+    sa.PrimaryKeyConstraint("id", name="auth_sessions_pkey"),
+    sa.UniqueConstraint("token_hash", name="auth_sessions_token_hash_key"),
+    sa.CheckConstraint(
+        "subject_type IN ('ADMIN', 'EDUCATOR')",
+        name="ck_auth_sessions_subject_type",
+    ),
+    sa.Index("ix_auth_sessions_subject", "subject_type", "subject_id"),
+)
+
+# 8. Append-only admin audit trail (Phase 0.3)
 admin_audit_log = sa.Table(
     "admin_audit_log",
     metadata,
     sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
-    sa.Column(
-        "created_at",
-        sa.DateTime(timezone=False),
-        nullable=True,
-        server_default=sa.text("CURRENT_TIMESTAMP"),
-    ),
-    sa.Column("admin_name", sa.Text(), nullable=True),
+    sa.Column("admin_id", postgresql.UUID(as_uuid=False), nullable=True),
+    sa.Column("admin_email", sa.Text(), nullable=True),
     sa.Column("action", sa.Text(), nullable=False),
     sa.Column("target_type", sa.Text(), nullable=True),
     sa.Column("target_id", sa.Text(), nullable=True),
-    sa.Column("session_id", sa.Text(), nullable=True),
-    sa.Column("note", sa.Text(), nullable=True),
-    sa.Column("internal_note", sa.Text(), nullable=True),
-    sa.Column("meta", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+    sa.Column(
+        "before_state",
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=True,
+    ),
+    sa.Column(
+        "after_state",
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=True,
+    ),
+    sa.Column("reason", sa.Text(), nullable=True),
+    sa.Column("ip", sa.Text(), nullable=True),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
     sa.PrimaryKeyConstraint("id", name="admin_audit_log_pkey"),
+    sa.ForeignKeyConstraint(
+        ["admin_id"],
+        ["admins.id"],
+        name="admin_audit_log_admin_id_fkey",
+        ondelete="RESTRICT",
+    ),
+    sa.Index("ix_admin_audit_log_created_at", "created_at"),
+    sa.Index("ix_admin_audit_log_action", "action"),
+    sa.Index("ix_admin_audit_log_admin_id", "admin_id"),
 )
 
-# 7. Reviewer ticket soft locks
+# 9. Reviewer ticket soft locks
 admin_claims = sa.Table(
     "admin_claims",
     metadata,

@@ -113,6 +113,11 @@ INVALID_CONTENT_TYPES = {
 MODERATION_SEVERITIES = ("NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL")
 CONDUCT_REDO_LIMIT = 1               # MEDIUM incidents allowed before the session is held
 
+# ── Admin Auth & Sessions (Phase 0.3) ───────────────────────
+ADMIN_ROLES = ("REVIEWER", "SENIOR_REVIEWER", "CONTENT_EDITOR", "SUPERADMIN")
+ADMIN_STATUSES = ("ACTIVE", "DISABLED")
+ADMIN_SESSION_TTL_HOURS = int(get_config("ADMIN_SESSION_TTL_HOURS", "12"))
+
 # ── Review Workflow ──────────────────────────────────────────
 SECURITY_FLAG_REASON = "CRITICAL_SECURITY_FLAG"
 CONDUCT_FLAG_REASON = "CONDUCT_FLAG"
