@@ -1,11 +1,11 @@
 # ui/admin.py
 """
-Admin dashboard - password-protected review queue, session records and
-educator talent pool.
+Admin dashboard - named administrator authentication, review queue, session records,
+educator talent pool, deduplicated view auditing, and role-gated audit log viewer.
 """
 
 from datetime import datetime, timedelta
-import hmac
+import json
 import os
 import re
 
@@ -21,6 +21,23 @@ from core.config import (
 )
 from core.database import get_conn
 from core.models import safe_json
+from services.admin_auth import (
+    AccountDisabledError,
+    AdminAuthError,
+    InvalidCredentialsError,
+    authenticate_admin,
+    can_review_sessions,
+    can_view_audit_logs,
+    create_auth_session,
+    has_any_active_admin,
+    logout_admin_session,
+    validate_auth_session,
+)
+from services.audit import (
+    list_audit_logs,
+    list_distinct_audit_actions,
+    record_admin_action,
+)
 from services.review import NOTE_REQUIRED, ReviewError, resolve_report, resolve_session
 from ui.conversation import render_conversation
 
@@ -36,6 +53,13 @@ STATUS_LABELS = {
     "ERROR": "Processing error",
 }
 IN_PROGRESS = "In progress"
+
+ROLE_BADGE_COLORS = {
+    "SUPERADMIN": "violet",
+    "SENIOR_REVIEWER": "blue",
+    "REVIEWER": "green",
+    "CONTENT_EDITOR": "orange",
+}
 
 PILLARS = (
     ("Pedagogy", "pedagogy"),
@@ -129,8 +153,16 @@ def _badge(label, color):
     return f":{color}-badge[{label}]"
 
 
+def _role_badge(role: str) -> str:
+    clean_role = str(role or "REVIEWER").upper()
+    color = ROLE_BADGE_COLORS.get(clean_role, "gray")
+    return _badge(clean_role, color)
+
+
 def _fmt_dt(value):
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone()
         return value.strftime("%d %b %Y, %H:%M")
     return str(value)[:16] if value else "-"
 
@@ -236,26 +268,121 @@ def _error_summary(state_data: dict) -> str:
     return f"{prefix}: {detail[:120]}" if detail else f"{prefix}."
 
 
-# ── Access control ───────────────────────────────────────────
+# ── Named Admin Authentication & Session Lifecycle ───────────
 
-def _admin_password():
+def _clear_admin_session_state() -> None:
+    st.session_state.pop("admin_session_token", None)
+    st.session_state.pop("admin_auth_session_id", None)
+    st.session_state.pop("admin_user", None)
+    st.session_state.pop("_audited_session_views", None)
+
+
+def _get_authenticated_admin() -> dict | None:
+    """
+    Validate the current `admin_session_token` in `st.session_state` against PostgreSQL.
+    Clears stale state immediately if the session expired, was revoked, or the admin was disabled.
+    """
+    raw_token = st.session_state.get("admin_session_token")
+    if not raw_token:
+        return None
+
+    validated = validate_auth_session(raw_token, expected_subject_type="ADMIN")
+    if not validated or not validated.get("admin"):
+        _clear_admin_session_state()
+        st.session_state["admin_login_error"] = (
+            "Your administrator session has expired or been revoked. Please sign in again."
+        )
+        return None
+
+    admin = validated["admin"]
+    st.session_state["admin_user"] = admin
+    st.session_state["admin_auth_session_id"] = validated["session_id"]
+    return admin
+
+
+def _handle_admin_login() -> None:
+    email = (st.session_state.get("admin_email_input") or "").strip()
+    password = st.session_state.get("admin_pw_input") or ""
+    st.session_state["admin_pw_input"] = ""
+
+    if not email or not password:
+        st.session_state["admin_login_error"] = "Both email and password are required."
+        return
+
     try:
-        pw = st.secrets.get("ADMIN_PASSWORD")
-    except Exception:
-        pw = None
-    return pw or os.getenv("ADMIN_PASSWORD")
+        admin = authenticate_admin(email, password)
+        sess = create_auth_session(
+            subject_type="ADMIN",
+            subject_id=admin["id"],
+        )
+    except (InvalidCredentialsError, AccountDisabledError) as exc:
+        _clear_admin_session_state()
+        st.session_state["admin_login_error"] = str(exc)
+        return
+    except AdminAuthError as exc:
+        _clear_admin_session_state()
+        st.session_state["admin_login_error"] = str(exc)
+        return
+
+    st.session_state["admin_session_token"] = sess["token"]
+    st.session_state["admin_auth_session_id"] = sess["id"]
+    st.session_state["admin_user"] = admin
+    st.session_state["_audited_session_views"] = set()
+    st.session_state.pop("admin_login_error", None)
 
 
-def _try_admin_unlock():
-    pw = _admin_password()
-    entered = st.session_state.get("admin_pw_input", "")
-    ok = bool(pw) and hmac.compare_digest(entered.encode(), str(pw).encode())
-    st.session_state.admin_ok = ok
-    st.session_state.admin_pw_failed = not ok
+def _handle_admin_logout() -> None:
+    raw_token = st.session_state.get("admin_session_token")
+    current_admin = st.session_state.get("admin_user")
+    logout_admin_session(raw_token, admin=current_admin)
+    _clear_admin_session_state()
+    st.session_state.pop("admin_login_error", None)
 
 
-def _lock_admin():
-    st.session_state.admin_ok = False
+def _record_session_view_once(
+    session_record: dict,
+    admin: dict | None,
+    *,
+    source: str = "detail",
+) -> bool:
+    """
+    Record `SESSION_VIEWED` once per `(auth_session_or_admin, evaluation_session_id)`
+    in `st.session_state` so Streamlit reruns do not spam duplicate audit rows.
+    """
+    if not isinstance(session_record, dict) or not session_record.get("id"):
+        return False
+    if not isinstance(admin, dict) or not admin.get("id"):
+        return False
+
+    eval_sid = str(session_record["id"])
+    scope_id = str(st.session_state.get("admin_auth_session_id") or admin["id"])
+    dedup_key = f"{scope_id}:{eval_sid}"
+
+    viewed = st.session_state.get("_audited_session_views")
+    if not isinstance(viewed, set):
+        viewed = set(viewed) if isinstance(viewed, (list, tuple)) else set()
+
+    if dedup_key in viewed:
+        st.session_state["_audited_session_views"] = viewed
+        return False
+
+    record_admin_action(
+        action="SESSION_VIEWED",
+        admin_id=str(admin["id"]),
+        admin_email=admin.get("email"),
+        target_type="evaluation_session",
+        target_id=eval_sid,
+        before_state=None,
+        after_state={
+            "phase": session_record.get("phase"),
+            "educator_id": session_record.get("educator_id"),
+            "source": source,
+        },
+        reason=f"Viewed session detail ({source})",
+    )
+    viewed.add(dedup_key)
+    st.session_state["_audited_session_views"] = viewed
+    return True
 
 
 # ── Data ─────────────────────────────────────────────────────
@@ -275,7 +402,8 @@ def _load_admin_data():
             cur.execute(
                 "SELECT f.id, f.session_id, f.educator_id, e.name AS educator_name, "
                 "f.reason, f.details, f.screenshot_1, f.screenshot_2, "
-                "f.status, f.resolution_note, f.created_at, f.resolved_at "
+                "f.status, f.resolution_note, f.resolution_action, f.resolved_by, "
+                "f.created_at, f.resolved_at "
                 "FROM evaluation_flags f "
                 "LEFT JOIN educators e ON e.id = f.educator_id "
                 "ORDER BY f.created_at DESC"
@@ -372,16 +500,22 @@ def _build_queue(sessions, flags):
 def _apply(fn, notice):
     try:
         fn()
-    except ReviewError as exc:
+    except (ReviewError, AdminAuthError) as exc:
         st.error(str(exc))
         return
     st.session_state["admin_notice"] = notice
     st.rerun()
 
 
-def _render_resolution(item):
-    kind = item["kind"]
+def _render_resolution(item, admin: dict):
     st.markdown("**Resolution**")
+    if not can_review_sessions(admin):
+        st.info(
+            f"Your role (`{admin.get('role')}`) has read-only access and cannot resolve review items."
+        )
+        return
+
+    kind = item["kind"]
     note = st.text_area(
         "Note to educator",
         key=f"note_{item['key']}",
@@ -391,7 +525,10 @@ def _render_resolution(item):
 
     if kind == "report":
         if st.button("Mark report as resolved", key=f"act_{item['key']}", type="primary"):
-            _apply(lambda: resolve_report(item["flag"]["id"], note), "Report resolved.")
+            _apply(
+                lambda: resolve_report(item["flag"]["id"], note, admin=admin),
+                "Report resolved.",
+            )
         return
 
     actions = QUEUE_KINDS[kind]["actions"]
@@ -405,7 +542,7 @@ def _render_resolution(item):
     for col, (action, label, btn_type) in zip(cols, actions):
         if col.button(label, key=f"act_{action}_{item['key']}", type=btn_type, width="stretch"):
             _apply(
-                lambda a=action: resolve_session(sid, a, note),
+                lambda a=action: resolve_session(sid, a, note, admin=admin),
                 ACTION_NOTICES[action].format(sid=_short_id(sid)),
             )
 
@@ -522,10 +659,12 @@ def _render_assessment(conv, state_data=None):
     if reviews:
         st.markdown("**Review history**")
         for r in reviews:
+            reviewer = r.get("reviewer_name") or r.get("resolved_by")
+            by_str = f" by {reviewer}" if reviewer else ""
             note = f": {r['note']}" if r.get("note") else ""
             st.markdown(
                 f"- {_fmt_iso(r.get('reviewed_at'))}  ·  "
-                f"**{ACTION_LABELS.get(r.get('action'), r.get('action'))}**{note}"
+                f"**{ACTION_LABELS.get(r.get('action'), r.get('action'))}**{by_str}{note}"
             )
 
 
@@ -533,7 +672,10 @@ def _render_report(flag):
     with st.container(border=True):
         status = "Resolved" if flag.get("status") == "RESOLVED" else "Open"
         st.markdown(f"**{flag.get('reason')}**  \n{flag.get('details') or 'No details provided.'}")
-        st.caption(f"{status}  ·  Reported {_fmt_dt(flag.get('created_at'))}")
+        meta = f"{status}  ·  Reported {_fmt_dt(flag.get('created_at'))}"
+        if flag.get("resolved_by"):
+            meta += f"  ·  Resolved by {flag['resolved_by']}"
+        st.caption(meta)
         if flag.get("resolution_note"):
             st.caption(f"Resolution: {flag['resolution_note']}")
         shots = [
@@ -545,7 +687,9 @@ def _render_report(flag):
             st.image(shots, width=320)
 
 
-def _render_session_detail(s):
+def _render_session_detail(s, admin: dict | None = None, *, view_source: str = "detail"):
+    _record_session_view_once(s, admin, source=view_source)
+
     conv = s["conversation"]
     st.caption(
         f"Session {s['id']}  ·  Started {_fmt_dt(s.get('created_at'))}  ·  "
@@ -571,7 +715,7 @@ def _render_session_detail(s):
 
 
 @st.dialog("Case review", width="large")
-def _review_dialog(item):
+def _review_dialog(item, admin: dict):
     cfg = QUEUE_KINDS[item["kind"]]
     st.markdown(_badge(*cfg["badge"]))
     st.markdown(f"### {_educator(item['record'])}")
@@ -583,17 +727,19 @@ def _review_dialog(item):
         _render_report(item["flag"])
 
     if item.get("session"):
-        _render_session_detail(item["session"])
+        _render_session_detail(
+            item["session"], admin=admin, view_source="case_review_dialog"
+        )
     else:
         st.info("The session linked to this report could not be found.")
 
     st.divider()
-    _render_resolution(item)
+    _render_resolution(item, admin)
 
 
 # ── Tabs ─────────────────────────────────────────────────────
 
-def _render_queue(queue):
+def _render_queue(queue, admin: dict):
     if not any(queue.values()):
         st.success("All clear. No sessions are waiting for action.")
         return
@@ -614,10 +760,10 @@ def _render_queue(queue):
                         f"Session {_short_id(session_id)}  ·  {item['when']}  ·  {item['summary']}"
                     )
                 if action.button("Review", key=f"open_{item['key']}", type="primary", width="stretch"):
-                    _review_dialog(item)
+                    _review_dialog(item, admin)
 
 
-def _render_sessions(sessions):
+def _render_sessions(sessions, admin: dict):
     f_status, f_query = st.columns([2, 3])
     status_options = list(dict.fromkeys([*STATUS_LABELS.values(), IN_PROGRESS]))
     picked = f_status.multiselect(
@@ -690,15 +836,15 @@ def _render_sessions(sessions):
     with st.container(border=True):
         head, action = st.columns([4, 1], vertical_alignment="center")
         head.markdown(f"#### {_educator(s)}")
-        if s["phase"] in ADMIN_PENDING_PHASES:
+        if s["phase"] in ADMIN_PENDING_PHASES and can_review_sessions(admin):
             if action.button(
                 "Open case review",
                 key=f"open_table_{s['id']}",
                 type="primary",
                 width="stretch",
             ):
-                _review_dialog(_session_item(s))
-        _render_session_detail(s)
+                _review_dialog(_session_item(s), admin)
+        _render_session_detail(s, admin=admin, view_source="sessions_table")
 
 
 _POOL_GROUPS = (
@@ -774,30 +920,161 @@ def _render_talent_pool(sessions):
         st.info("No completed evaluations yet.")
 
 
+def _format_audit_actor(entry: dict) -> str:
+    name = (entry.get("admin_name") or "").strip()
+    email = (entry.get("admin_email") or "").strip()
+    aid = str(entry.get("admin_id") or "").strip()
+    if name and email:
+        return f"{name} ({email})"
+    return email or name or (aid[:8] if aid else "System")
+
+
+def _format_audit_target(entry: dict) -> str:
+    ttype = (entry.get("target_type") or "").strip()
+    tid = (entry.get("target_id") or "").strip()
+    if ttype and tid:
+        return f"{ttype}:{_short_id(tid)}"
+    return tid or ttype or "-"
+
+
+def _render_audit_log(admin: dict):
+    """Read-only Audit Log tab restricted to SENIOR_REVIEWER and SUPERADMIN."""
+    if not can_view_audit_logs(admin):
+        st.error("Access denied: Audit logs are restricted to Senior Reviewers and Superadmins.")
+        return
+
+    st.caption(
+        "Append-only record of administrator sign-ins, session reviews, dispute resolutions, and case views."
+    )
+
+    distinct_actions = list_distinct_audit_actions()
+    action_options = ["All actions", *distinct_actions]
+
+    c_action, c_actor, c_limit = st.columns([2, 3, 1])
+    picked_action = c_action.selectbox(
+        "Action",
+        action_options,
+        index=0,
+        key="admin_audit_action_filter",
+    )
+    actor_query = c_actor.text_input(
+        "Filter by admin",
+        placeholder="Admin name, email or ID",
+        key="admin_audit_actor_filter",
+    ).strip()
+    limit_val = c_limit.selectbox(
+        "Rows",
+        [50, 100, 250],
+        index=1,
+        key="admin_audit_limit_filter",
+    )
+
+    action_filter = None if picked_action == "All actions" else picked_action
+    entries = list_audit_logs(
+        limit=int(limit_val),
+        action_filter=action_filter,
+        admin_filter=actor_query or None,
+    )
+
+    if not entries:
+        st.info("No audit log entries match these filters.")
+        return
+
+    table_rows = [
+        {
+            "Timestamp": e.get("created_at"),
+            "Admin": _format_audit_actor(e),
+            "Action": e.get("action") or "-",
+            "Target": _format_audit_target(e),
+            "Reason": e.get("reason") or "-",
+        }
+        for e in entries
+    ]
+    st.dataframe(
+        table_rows,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Timestamp": st.column_config.DatetimeColumn(format="DD MMM YYYY, HH:mm:ss"),
+        },
+    )
+
+    st.markdown("##### Detailed State Changes")
+    for e in entries[:50]:
+        ts = _fmt_dt(e.get("created_at"))
+        actor = _format_audit_actor(e)
+        target = _format_audit_target(e)
+        label = f"{ts}  ·  {e.get('action')}  ·  {actor}  ·  {target}"
+        with st.expander(label):
+            st.caption(
+                f"Audit ID #{e.get('id')}  ·  Target: `{e.get('target_type') or '-'}` / `{e.get('target_id') or '-'}`"
+                + (f"  ·  Reason: {e.get('reason')}" if e.get("reason") else "")
+            )
+            col_before, col_after = st.columns(2)
+            with col_before:
+                st.markdown("**Before state**")
+                if e.get("before_state") is not None:
+                    st.code(
+                        json.dumps(e["before_state"], indent=2, default=str),
+                        language="json",
+                    )
+                else:
+                    st.caption("None")
+            with col_after:
+                st.markdown("**After state**")
+                if e.get("after_state") is not None:
+                    st.code(
+                        json.dumps(e["after_state"], indent=2, default=str),
+                        language="json",
+                    )
+                else:
+                    st.caption("None")
+
+
 # ── Entry point ──────────────────────────────────────────────
 
 def _render_login():
-    _, mid, _ = st.columns([1, 1.2, 1])
+    _, mid, _ = st.columns([1, 1.25, 1])
     with mid:
+        if not has_any_active_admin():
+            st.info(
+                "No active administrator accounts exist yet. Create your first `SUPERADMIN` via CLI:\n\n"
+                "`python scripts/manage_admins.py create --email you@example.com --name \"Your Name\" --role SUPERADMIN`"
+            )
+
         with st.form("admin_login"):
-            st.markdown("#### Administrator access")
-            st.caption("Enter the admin password to open the dashboard.")
+            st.markdown("#### Administrator Sign In")
+            st.caption("Sign in with your named administrator email and password.")
+            st.text_input("Email", key="admin_email_input", placeholder="name@oll.co")
             st.text_input("Password", type="password", key="admin_pw_input")
             st.form_submit_button(
-                "Unlock", on_click=_try_admin_unlock, type="primary", width="stretch"
+                "Sign in",
+                on_click=_handle_admin_login,
+                type="primary",
+                width="stretch",
             )
-        if st.session_state.get("admin_pw_failed"):
-            st.error("Incorrect password.")
+
+        login_err = st.session_state.get("admin_login_error")
+        if login_err:
+            st.error(login_err)
 
 
 def render_admin_dashboard():
-    if not _admin_password():
-        st.warning("The admin dashboard is disabled until an ADMIN_PASSWORD is set.")
-        return
-
-    if not st.session_state.get("admin_ok"):
+    admin = _get_authenticated_admin()
+    if not admin:
         _render_login()
         return
+
+    # Sidebar identity & logout
+    st.sidebar.markdown("### OLL Admin Console")
+    st.sidebar.markdown(f"**{admin['name']}**  \n{_role_badge(admin['role'])}")
+    st.sidebar.caption(admin["email"])
+    st.sidebar.button(
+        "Logout",
+        key="admin_sidebar_logout_btn",
+        on_click=_handle_admin_logout,
+        width="stretch",
+    )
 
     notice = st.session_state.pop("admin_notice", None)
     if notice:
@@ -807,11 +1084,19 @@ def render_admin_dashboard():
     queue = _build_queue(sessions, flags)
     pending = sum(len(items) for items in queue.values())
 
-    head, lock = st.columns([5, 1], vertical_alignment="center")
+    head, identity_col, logout_col = st.columns([4, 2, 1], vertical_alignment="center")
     with head:
         st.markdown("## Admin Dashboard")
         st.caption("Review flagged sessions, record decisions and track educator performance.")
-    lock.button("Lock dashboard", key="admin_lock_btn", on_click=_lock_admin, width="stretch")
+    with identity_col:
+        st.markdown(f"**{admin['name']}** {_role_badge(admin['role'])}")
+        st.caption(admin["email"])
+    logout_col.button(
+        "Logout",
+        key="admin_header_logout_btn",
+        on_click=_handle_admin_logout,
+        width="stretch",
+    )
 
     week_ago = datetime.now() - timedelta(days=LIMIT_WINDOW_DAYS)
     statuses = [_status(s["phase"]) for s in sessions]
@@ -822,7 +1107,8 @@ def render_admin_dashboard():
         sum(
             1
             for s in sessions
-            if isinstance(s.get("created_at"), datetime) and s["created_at"] >= week_ago
+            if isinstance(s.get("created_at"), datetime)
+            and s["created_at"].replace(tzinfo=None) >= week_ago
         ),
         border=True,
     )
@@ -830,10 +1116,18 @@ def render_admin_dashboard():
     m4.metric("Not certified", statuses.count("Not certified"), border=True)
     m5.metric("Awaiting action", pending, border=True)
 
-    tab_queue, tab_sessions, tab_pool = st.tabs(["Action queue", "Sessions", "Talent pool"])
-    with tab_queue:
-        _render_queue(queue)
-    with tab_sessions:
-        _render_sessions(sessions)
-    with tab_pool:
+    show_audit_tab = can_view_audit_logs(admin)
+    tab_titles = ["Action queue", "Sessions", "Talent pool"]
+    if show_audit_tab:
+        tab_titles.append("Audit log")
+
+    rendered_tabs = st.tabs(tab_titles)
+    with rendered_tabs[0]:
+        _render_queue(queue, admin)
+    with rendered_tabs[1]:
+        _render_sessions(sessions, admin)
+    with rendered_tabs[2]:
         _render_talent_pool(sessions)
+    if show_audit_tab:
+        with rendered_tabs[3]:
+            _render_audit_log(admin)

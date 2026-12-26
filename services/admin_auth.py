@@ -246,6 +246,18 @@ def can_edit_content(admin: dict | None) -> bool:
     return has_role(admin, "CONTENT_EDITOR", "SUPERADMIN")
 
 
+def can_view_audit_logs(admin: dict | None) -> bool:
+    return has_role(admin, "SENIOR_REVIEWER", "SUPERADMIN")
+
+
+def has_any_active_admin() -> bool:
+    """Return True if at least one ACTIVE administrator account exists."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM admins WHERE status = 'ACTIVE' LIMIT 1")
+            return cur.fetchone() is not None
+
+
 # ── Admin CRUD & Lifecycle (Used by CLI & Superadmin Ops) ────
 
 def get_admin_by_email(email: str) -> dict | None:
@@ -504,6 +516,16 @@ def authenticate_admin(
         norm_email = normalize_email(email)
     except ValueError as exc:
         verify_password(password or "", _DUMMY_PASSWORD_HASH)
+        raw_email = (email or "").strip()[:120] or None
+        record_admin_action(
+            action="LOGIN_FAILED",
+            admin_id=None,
+            admin_email=raw_email,
+            target_type="admin",
+            target_id=raw_email,
+            reason="invalid_email_format",
+            ip=ip,
+        )
         raise InvalidCredentialsError("Invalid email or password.") from exc
 
     with get_conn() as conn:
@@ -518,7 +540,7 @@ def authenticate_admin(
     if not row:
         verify_password(password or "", _DUMMY_PASSWORD_HASH)
         record_admin_action(
-            action="ADMIN_LOGIN_FAILED",
+            action="LOGIN_FAILED",
             admin_id=None,
             admin_email=norm_email,
             target_type="admin",
@@ -530,7 +552,7 @@ def authenticate_admin(
 
     if not verify_password(password or "", row["password_hash"]):
         record_admin_action(
-            action="ADMIN_LOGIN_FAILED",
+            action="LOGIN_FAILED",
             admin_id=str(row["id"]),
             admin_email=row["email"],
             target_type="admin",
@@ -542,7 +564,7 @@ def authenticate_admin(
 
     if row["status"] != "ACTIVE":
         record_admin_action(
-            action="ADMIN_LOGIN_BLOCKED_DISABLED",
+            action="LOGIN_FAILED",
             admin_id=str(row["id"]),
             admin_email=row["email"],
             target_type="admin",
@@ -566,11 +588,16 @@ def authenticate_admin(
             updated_admin = _public_admin(cur.fetchone())
 
             record_admin_action(
-                action="ADMIN_LOGIN_SUCCEEDED",
+                action="LOGIN_SUCCESS",
                 admin_id=updated_admin["id"],
                 admin_email=updated_admin["email"],
                 target_type="admin",
                 target_id=updated_admin["id"],
+                after_state={
+                    "email": updated_admin["email"],
+                    "role": updated_admin["role"],
+                },
+                reason="Administrator signed in",
                 ip=ip,
                 cur=cur,
             )
@@ -782,3 +809,84 @@ def revoke_subject_sessions(subject_type: str, subject_id: str) -> int:
             count = cur.rowcount
         conn.commit()
     return count
+
+
+def logout_admin_session(
+    raw_token: str | None,
+    *,
+    admin: dict | None = None,
+    ip: str | None = None,
+) -> bool:
+    """
+    Revoke an active admin `auth_session` and record a `LOGOUT` audit row in the
+    same transaction. Returns True if an unrevoked session was revoked.
+    """
+    session_id = None
+    resolved_admin = admin if isinstance(admin, dict) else None
+
+    if isinstance(raw_token, str) and raw_token.strip():
+        token_hash = hash_session_token(raw_token.strip())
+        with get_conn() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT s.id AS session_id,
+                           s.revoked_at,
+                           a.id AS admin_id,
+                           a.email AS admin_email,
+                           a.name AS admin_name,
+                           a.role AS admin_role
+                    FROM auth_sessions s
+                    LEFT JOIN admins a
+                      ON s.subject_type = 'ADMIN'
+                     AND a.id::text = s.subject_id
+                    WHERE s.token_hash = %s
+                    FOR UPDATE OF s
+                    """,
+                    (token_hash,),
+                )
+                row = cur.fetchone()
+                revoked = False
+                if row:
+                    session_id = str(row["session_id"])
+                    if resolved_admin is None and row.get("admin_id"):
+                        resolved_admin = {
+                            "id": str(row["admin_id"]),
+                            "email": row.get("admin_email"),
+                            "name": row.get("admin_name"),
+                            "role": row.get("admin_role"),
+                        }
+                    if row["revoked_at"] is None:
+                        cur.execute(
+                            "UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = %s",
+                            (session_id,),
+                        )
+                        revoked = cur.rowcount == 1
+
+                if resolved_admin and resolved_admin.get("id"):
+                    record_admin_action(
+                        action="LOGOUT",
+                        admin_id=str(resolved_admin["id"]),
+                        admin_email=resolved_admin.get("email"),
+                        target_type="auth_session",
+                        target_id=session_id,
+                        after_state={"revoked": revoked},
+                        reason="Administrator logged out",
+                        ip=ip,
+                        cur=cur,
+                    )
+            conn.commit()
+        return revoked
+
+    if resolved_admin and resolved_admin.get("id"):
+        record_admin_action(
+            action="LOGOUT",
+            admin_id=str(resolved_admin["id"]),
+            admin_email=resolved_admin.get("email"),
+            target_type="auth_session",
+            target_id=None,
+            after_state={"revoked": False},
+            reason="Administrator logged out",
+            ip=ip,
+        )
+    return False

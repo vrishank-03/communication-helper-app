@@ -16,7 +16,7 @@ from core.config import logger
 from core.database import get_conn
 from core.models import safe_json
 
-__all__ = ["record_admin_action", "list_audit_logs"]
+__all__ = ["record_admin_action", "list_audit_logs", "list_distinct_audit_actions"]
 
 _SENSITIVE_KEYS = frozenset(
     {
@@ -203,3 +203,12 @@ def list_audit_logs(
             rows = cur.fetchall()
 
     return [_format_audit_row(r) for r in rows]
+
+
+def list_distinct_audit_actions() -> list[str]:
+    """Return all distinct `action` names currently recorded in `admin_audit_log`, sorted A-Z."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT action FROM admin_audit_log ORDER BY action ASC")
+            rows = cur.fetchall()
+    return [str(r[0]) for r in rows if r and r[0]]

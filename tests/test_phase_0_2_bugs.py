@@ -22,6 +22,7 @@ from core.config import ADMIN_PENDING_PHASES, COMPLETED_PHASES, FAILSAFE_MODEL
 from core.database import get_conn
 from core.models import safe_json
 from services import auth
+from services.admin_auth import create_admin
 from services.jobs import (
     ActiveJobLeaseError,
     StaleJobLeaseError,
@@ -46,9 +47,10 @@ class _DBTestMixin:
         self._test_prefix = f"TEST_P02_{uuid.uuid4().hex[:8].upper()}"
         self._educator_ids: list[str] = []
         self._session_ids: list[str] = []
+        self._admin_ids: list[str] = []
 
     def tearDown(self):
-        if not self._session_ids and not self._educator_ids:
+        if not self._session_ids and not self._educator_ids and not self._admin_ids:
             return
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -74,7 +76,32 @@ class _DBTestMixin:
                         "DELETE FROM educators WHERE id = ANY(%s)",
                         (self._educator_ids,),
                     )
+                if self._admin_ids:
+                    cur.execute("SET LOCAL app.audit_test_cleanup = 'allow'")
+                    cur.execute(
+                        "DELETE FROM admin_audit_log WHERE admin_id::text = ANY(%s) OR target_id = ANY(%s)",
+                        (self._admin_ids, self._admin_ids + self._session_ids),
+                    )
+                    cur.execute(
+                        "DELETE FROM auth_sessions WHERE subject_id = ANY(%s)",
+                        (self._admin_ids,),
+                    )
+                    cur.execute(
+                        "DELETE FROM admins WHERE id::text = ANY(%s)",
+                        (self._admin_ids,),
+                    )
             conn.commit()
+
+    def _create_reviewer_admin(self) -> dict:
+        admin = create_admin(
+            name="Test Master Trainer",
+            email=f"{self._test_prefix.lower()}@p02.test.local",
+            password="ReviewerPassword#2026",
+            role="REVIEWER",
+            reason=f"test {self._test_prefix}",
+        )
+        self._admin_ids.append(admin["id"])
+        return admin
 
     def _create_educator(self, suffix="ED1") -> str:
         ed_id = f"{self._test_prefix}_{suffix}"
@@ -254,15 +281,20 @@ class TestC1EscalatedConduct(_DBTestMixin, unittest.TestCase):
                 )
             conn.commit()
 
+        reviewer = self._create_reviewer_admin()
+
         # Both confirm and clear require a mandatory note
         with self.assertRaises(ReviewError):
-            resolve_session(sid_reject, "CONDUCT_CONFIRMED", "")
+            resolve_session(sid_reject, "CONDUCT_CONFIRMED", "", admin=reviewer)
         with self.assertRaises(ReviewError):
-            resolve_session(sid_clear, "CONDUCT_CLEARED", "   ")
+            resolve_session(sid_clear, "CONDUCT_CLEARED", "   ", admin=reviewer)
 
         # Confirm rejection
         new_phase_1 = resolve_session(
-            sid_reject, "CONDUCT_CONFIRMED", "Confirmed violation of classroom conduct policy."
+            sid_reject,
+            "CONDUCT_CONFIRMED",
+            "Confirmed violation of classroom conduct policy.",
+            admin=reviewer,
         )
         self.assertEqual(new_phase_1, "REJECTED")
         row1 = self._fetch_session(sid_reject)
@@ -274,6 +306,7 @@ class TestC1EscalatedConduct(_DBTestMixin, unittest.TestCase):
             sid_clear,
             "CONDUCT_CLEARED",
             "False positive on technical terminology; cleared to resubmit follow-up.",
+            admin=reviewer,
         )
         self.assertEqual(new_phase_2, "FOLLOW_UP")
         row2 = self._fetch_session(sid_clear)
@@ -305,7 +338,8 @@ class TestC1EscalatedConduct(_DBTestMixin, unittest.TestCase):
         self.assertIsNone(auth.find_active_session(ed_id))
 
         # If an admin later clears the conduct hold, find_active_session resumes it cleanly
-        resolve_session(sid, "CONDUCT_CLEARED", "Cleared after manual review.")
+        reviewer = self._create_reviewer_admin()
+        resolve_session(sid, "CONDUCT_CLEARED", "Cleared after manual review.", admin=reviewer)
         resumed = auth.find_active_session(ed_id)
         self.assertIsNotNone(resumed)
         self.assertEqual(resumed["id"], sid)
