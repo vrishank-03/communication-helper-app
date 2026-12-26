@@ -26,6 +26,7 @@ Failure model
 * anything else           -> session set to ERROR (video kept), then re-raised
 """
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -39,15 +40,20 @@ from celery.exceptions import Retry as CeleryRetry, SoftTimeLimitExceeded
 from psycopg2.extras import RealDictCursor
 
 from core.config import (
+    CELERY_TASK_SOFT_TIME_LIMIT_S,
+    CELERY_TASK_TIME_LIMIT_S,
     ESCALATION_STREAK,
     FAILSAFE_MODEL,
     FALLBACK_QUESTION,
+    JOB_DEADLINE_S,
     JOB_HEARTBEAT_SECONDS,
     JOB_RUNNING_LEASE_SECONDS,
     MAX_TOTAL_VIDEOS,
     MIN_WORDS_FOLLOWUP,
     MIN_WORDS_INITIAL,
     RETAINED_VIDEO_DIR,
+    UPLOAD_POLL_S,
+    UPLOAD_TIMEOUT_S,
     logger,
 )
 from core.database import get_conn
@@ -57,6 +63,12 @@ from services.jobs import (
     claim_job_lease,
     complete_job_in_tx,
     renew_job_lease,
+)
+from services.storage import (
+    delete_media_object,
+    get_latest_session_media_object,
+    get_media_object,
+    get_storage_backend,
 )
 from worker.celery_app import (
     ContentBlocked,
@@ -87,15 +99,7 @@ from worker.prompts import (
 )
 
 
-# ── Tunables (env-overridable; move into core.config if you prefer) ──
-
-# Max time to wait for Google to finish processing an uploaded video.
-UPLOAD_TIMEOUT_S = int(os.environ.get("UPLOAD_TIMEOUT_S", "180"))
-UPLOAD_POLL_S = 3
-
-# Max wall-clock time for one whole job. Checked between stages, so it also
-# works under `--pool=solo` where Celery's own time limits are not enforced.
-JOB_DEADLINE_S = int(os.environ.get("JOB_DEADLINE_S", "900"))
+# ── Tunables (aligned via core.config in Phase 0.5) ──────────
 
 # Run the conduct screen on EVERY transcript, not only when the transcriber
 # labelled it INAPPROPRIATE_OR_OFFENSIVE. Costs one extra model call per video.
@@ -138,7 +142,7 @@ def _start_lease_heartbeat(
 
     def _beat():
         while not stop_event.wait(JOB_HEARTBEAT_SECONDS):
-            if time.monotonic() > hard_deadline_monotonic + 15:
+            if time.monotonic() > hard_deadline_monotonic:
                 logger.warning(
                     f"worker.task - Hard deadline reached for job {job_id[:8]}; stopping lease heartbeat."
                 )
@@ -401,24 +405,38 @@ def _decide(p, t, c, low_confidence):
     name="worker.task.process_video_submission",
     autoretry_for=(),
     max_retries=2,
-    # Enforced by the prefork pool only; the stage checks below cover `--pool=solo`.
-    soft_time_limit=JOB_DEADLINE_S + 60,
-    time_limit=JOB_DEADLINE_S + 120,
+    # Aligned with core.config; stage checks below also cover `--pool=solo`.
+    soft_time_limit=CELERY_TASK_SOFT_TIME_LIMIT_S,
+    time_limit=CELERY_TASK_TIME_LIMIT_S,
 )
-def process_video_submission(self, session_id, file_path, task_type="INITIAL", job_id=None):
+def process_video_submission(
+    self,
+    session_id,
+    file_path=None,
+    task_type="INITIAL",
+    job_id=None,
+    media_object_id=None,
+):
     """Background AI evaluation of an educator's video submission."""
     sid = str(session_id)[:8]
-    logger.info(f"[{sid}] {task_type} JOB STARTED - File: {file_path} - Job: {job_id}")
+    logger.info(
+        f"[{sid}] {task_type} JOB STARTED - File: {file_path} - Job: {job_id} - Media: {media_object_id}"
+    )
 
     remote = None
     retained_file = None
+    resolved_media_object_id = None
+    resolved_storage_backend = None
+    temp_stack = ExitStack()
     phase = "ERROR"             # failsafe default
     keep_retained = True        # only flipped to False after a successful final DB write
-    tmp_safe_to_delete = False  # only True once the video is safely copied (or not needed)
+    tmp_safe_to_delete = False  # only True once the video is safely copied (legacy mode)
     conversation = None         # None until the session has been loaded
     state_data = None
     round_number = 1
-    deadline = time.monotonic() + JOB_DEADLINE_S
+    started_at_monotonic = time.monotonic()
+    deadline = started_at_monotonic + JOB_DEADLINE_S
+    heartbeat_cutoff = started_at_monotonic + CELERY_TASK_SOFT_TIME_LIMIT_S
 
     active_job_id = None
     req_id = getattr(getattr(self, "request", None), "id", None)
@@ -485,7 +503,7 @@ def process_video_submission(self, session_id, file_path, task_type="INITIAL", j
         active_job_id = claim["job_id"]
         owns_lease = True
         hb_stop, hb_lost, hb_thread = _start_lease_heartbeat(
-            active_job_id, lease_owner, deadline
+            active_job_id, lease_owner, heartbeat_cutoff
         )
 
         # Re-read authoritative session state AFTER acquiring the lease
@@ -538,21 +556,54 @@ def process_video_submission(self, session_id, file_path, task_type="INITIAL", j
             tmp_safe_to_delete = True
             return {"session_id": session_id, "phase": row.get("phase"), "skipped": "duplicate"}
 
-        # ── Video Retention (Safe Recovery) ───────────────────
-        os.makedirs(RETAINED_VIDEO_DIR, exist_ok=True)
-        retained_file = os.path.join(RETAINED_VIDEO_DIR, f"{session_id}.mp4")
+        # ── Media Resolution (`media_objects` with legacy `file_path` fallback) ──
+        media_record = None
+        if media_object_id:
+            candidate = get_media_object(media_object_id)
+            if candidate and candidate.get("status") == "ACTIVE":
+                media_record = candidate
+        if media_record is None:
+            media_record = get_latest_session_media_object(
+                session_id,
+                task_type=task_type,
+                active_only=True,
+            )
 
-        if file_path and os.path.abspath(file_path) != os.path.abspath(retained_file):
-            shutil.copy2(file_path, retained_file)
-        tmp_safe_to_delete = True  # copy done (or nothing to copy)
+        if media_record is not None:
+            resolved_media_object_id = str(media_record["id"])
+            resolved_storage_backend = get_storage_backend(
+                media_record["storage_backend"],
+                bucket=media_record.get("bucket"),
+            )
+            media_suffix = os.path.splitext(media_record["object_key"])[1] or ".mp4"
+            temp_media_path = temp_stack.enter_context(
+                resolved_storage_backend.download_to_temp(
+                    media_record["object_key"],
+                    suffix=media_suffix,
+                )
+            )
+            upload_source_path = str(temp_media_path)
+            logger.info(
+                f"[{sid}] Resolved media_object {resolved_media_object_id[:8]} "
+                f"({media_record['storage_backend']}:{media_record['object_key']})"
+            )
+        else:
+            # Seamless fallback for pre-0.5 legacy jobs / tests using file_path & RETAINED_VIDEO_DIR
+            os.makedirs(RETAINED_VIDEO_DIR, exist_ok=True)
+            retained_file = os.path.join(RETAINED_VIDEO_DIR, f"{session_id}.mp4")
 
-        if not os.path.exists(retained_file):
-            raise FileNotFoundError(f"Retained video file missing: {retained_file}")
+            if file_path and os.path.abspath(file_path) != os.path.abspath(retained_file):
+                shutil.copy2(file_path, retained_file)
+            tmp_safe_to_delete = True  # copy done (or nothing to copy)
+
+            if not os.path.exists(retained_file):
+                raise FileNotFoundError(f"Retained video file missing: {retained_file}")
+            upload_source_path = retained_file
 
         # ── Upload video to Google ───────────────────────────
         _check_time("upload")
         logger.info(f"[{sid}] Uploading video to Gemini...")
-        remote = gemini_client.files.upload(file=retained_file)
+        remote = gemini_client.files.upload(file=upload_source_path)
 
         upload_deadline = time.monotonic() + UPLOAD_TIMEOUT_S
         while True:
@@ -963,6 +1014,8 @@ def process_video_submission(self, session_id, file_path, task_type="INITIAL", j
 
     except SoftTimeLimitExceeded as exc:
         logger.warning(f"[{sid}] ⚠ Task time limit hit. Marking as ERROR for UI retry.")
+        if not owns_lease:
+            return {"session_id": session_id, "skipped": "timeout_before_lease"}
         return _fail(
             session_id,
             "timeout",
@@ -1013,27 +1066,43 @@ def process_video_submission(self, session_id, file_path, task_type="INITIAL", j
         except Exception as e:
             logger.warning(f"[{sid}] Could not delete remote file: {e}")
 
-        # Cleanup local files (only when this worker legitimately held the lease)
+        # Always clean up worker temp download files
+        try:
+            temp_stack.close()
+        except Exception as e:
+            logger.warning(f"[{sid}] Could not clean up worker temp download file: {e}")
+
+        # Cleanup retained/stored media (only when this worker legitimately held the lease)
         if owns_lease and not (hb_lost is not None and hb_lost.is_set()):
             try:
-                if not keep_retained and retained_file and os.path.exists(retained_file):
-                    os.remove(retained_file)
-                    logger.info(f"[{sid}] Local retained video deleted.")
+                if resolved_media_object_id:
+                    if not keep_retained:
+                        delete_media_object(
+                            resolved_media_object_id,
+                            storage_backend=resolved_storage_backend,
+                        )
+                        logger.info(
+                            f"[{sid}] Stored media_object {resolved_media_object_id[:8]} deleted."
+                        )
+                else:
+                    if not keep_retained and retained_file and os.path.exists(retained_file):
+                        os.remove(retained_file)
+                        logger.info(f"[{sid}] Local retained video deleted.")
 
-                same_as_retained = (
-                    file_path
-                    and retained_file
-                    and os.path.abspath(file_path) == os.path.abspath(retained_file)
-                )
-                if (
-                    tmp_safe_to_delete
-                    and file_path
-                    and not same_as_retained
-                    and os.path.exists(file_path)
-                ):
-                    os.remove(file_path)
-                    logger.info(f"[{sid}] Streamlit tmp video deleted.")
+                    same_as_retained = (
+                        file_path
+                        and retained_file
+                        and os.path.abspath(file_path) == os.path.abspath(retained_file)
+                    )
+                    if (
+                        tmp_safe_to_delete
+                        and file_path
+                        and not same_as_retained
+                        and os.path.exists(file_path)
+                    ):
+                        os.remove(file_path)
+                        logger.info(f"[{sid}] Streamlit tmp video deleted.")
             except Exception as e:
-                logger.warning(f"[{sid}] Could not delete local video: {e}")
+                logger.warning(f"[{sid}] Could not delete retained/local video: {e}")
 
         logger.info(f"[{sid}] Cleanup complete.\n")

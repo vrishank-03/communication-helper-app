@@ -6,3 +6,4 @@ psycopg2-binary
 pandas
 sqlalchemy
 alembic
+boto3

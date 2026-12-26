@@ -39,6 +39,7 @@ from services.audit import (
     record_admin_action,
 )
 from services.review import NOTE_REQUIRED, ReviewError, resolve_report, resolve_session
+from services.storage import resolve_submission_media_path
 from ui.conversation import render_conversation
 
 # ── Labels ───────────────────────────────────────────────────
@@ -410,9 +411,24 @@ def _load_admin_data():
             )
             flags = [dict(r) for r in cur.fetchall()]
 
+            cur.execute(
+                "SELECT sub.id, sub.session_id, sub.task_type, sub.file_sha256, "
+                "sub.media_object_id, sub.created_at, "
+                "mo.storage_backend, mo.bucket, mo.object_key, mo.content_type, "
+                "mo.duration_seconds, mo.status AS media_status "
+                "FROM submissions sub "
+                "LEFT JOIN media_objects mo ON mo.id = sub.media_object_id "
+                "ORDER BY sub.created_at DESC"
+            )
+            submission_rows = [dict(r) for r in cur.fetchall()]
+
     flags_by_session = {}
     for f in flags:
         flags_by_session.setdefault(f["session_id"], []).append(f)
+
+    submissions_by_session = {}
+    for sub in submission_rows:
+        submissions_by_session.setdefault(sub["session_id"], []).append(sub)
 
     for s in sessions:
         conv = safe_json(s.get("conversation"), [])
@@ -420,6 +436,7 @@ def _load_admin_data():
         sd = safe_json(s.get("state_data"), {})
         s["state_data"] = sd if isinstance(sd, dict) else {}
         s["flags"] = flags_by_session.get(s["id"], [])
+        s["submissions"] = submissions_by_session.get(s["id"], [])
 
     return sessions, flags
 
@@ -687,6 +704,53 @@ def _render_report(flag):
             st.image(shots, width=320)
 
 
+def _resolve_session_playback_sources(s: dict) -> list[dict]:
+    """
+    Resolve retained video playback sources (local paths or S3/R2 presigned URLs)
+    for a session via `services.storage.resolve_submission_media_path`, including
+    clean fallback for legacy `file_path` / `RETAINED_VIDEO_DIR` rows.
+    """
+    resolved: list[dict] = []
+    seen_sources: set[str] = set()
+
+    for sub in (s.get("submissions") or []):
+        if not isinstance(sub, dict):
+            continue
+        src = resolve_submission_media_path(sub)
+        if src is None:
+            continue
+        src_key = str(src)
+        if src_key in seen_sources:
+            continue
+        seen_sources.add(src_key)
+        resolved.append(
+            {
+                "task_type": sub.get("task_type") or "VIDEO",
+                "source": src,
+                "duration_seconds": sub.get("duration_seconds"),
+            }
+        )
+
+    if not resolved:
+        fallback_src = resolve_submission_media_path(
+            {
+                "session_id": s.get("id"),
+                "file_path": s.get("file_path"),
+                "media_object_id": s.get("media_object_id"),
+            }
+        )
+        if fallback_src is not None:
+            resolved.append(
+                {
+                    "task_type": "RETAINED",
+                    "source": fallback_src,
+                    "duration_seconds": None,
+                }
+            )
+
+    return resolved
+
+
 def _render_session_detail(s, admin: dict | None = None, *, view_source: str = "detail"):
     _record_session_view_once(s, admin, source=view_source)
 
@@ -696,11 +760,24 @@ def _render_session_detail(s, admin: dict | None = None, *, view_source: str = "
         f"Status: {_status(s['phase'])}"
     )
     reports = [f for f in s["flags"] if f["reason"] not in SYSTEM_FLAG_REASONS]
+    playback_items = _resolve_session_playback_sources(s)
 
     tab_assess, tab_conv, tab_reports = st.tabs(
         ["Assessment", "Conversation", f"Reports ({len(reports)})"]
     )
     with tab_assess:
+        if playback_items:
+            with st.expander(
+                "Retained video playback",
+                expanded=s.get("phase") in ADMIN_PENDING_PHASES,
+            ):
+                for idx, item in enumerate(playback_items, start=1):
+                    label = str(item["task_type"]).replace("_", " ").title()
+                    dur = item.get("duration_seconds")
+                    dur_txt = f" ({dur:.1f}s)" if isinstance(dur, (int, float)) else ""
+                    if len(playback_items) > 1:
+                        st.caption(f"Submission {idx}: {label}{dur_txt}")
+                    st.video(str(item["source"]))
         _render_assessment(conv, s.get("state_data"))
     with tab_conv:
         if conv:

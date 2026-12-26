@@ -7,3 +7,5 @@ venv/
 .streamlit/secrets.toml
 data/*.db
 data/flag_attachments/
+data/retained_videos/
+data/media/

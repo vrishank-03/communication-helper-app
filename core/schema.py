@@ -168,6 +168,73 @@ evaluation_sessions = sa.Table(
     ),
 )
 
+# 2b. Pluggable media storage catalog (Phase 0.5)
+media_objects = sa.Table(
+    "media_objects",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
+    sa.Column("storage_backend", sa.Text(), nullable=False),
+    sa.Column("bucket", sa.Text(), nullable=True),
+    sa.Column("object_key", sa.Text(), nullable=False),
+    sa.Column("content_type", sa.Text(), nullable=False),
+    sa.Column("size_bytes", sa.BigInteger(), nullable=False),
+    sa.Column("sha256", sa.Text(), nullable=False),
+    sa.Column("duration_seconds", sa.Double(), nullable=True),
+    sa.Column(
+        "has_video",
+        sa.Boolean(),
+        nullable=False,
+        server_default=sa.text("true"),
+    ),
+    sa.Column(
+        "has_audio",
+        sa.Boolean(),
+        nullable=False,
+        server_default=sa.text("true"),
+    ),
+    sa.Column("video_codec", sa.Text(), nullable=True),
+    sa.Column("audio_codec", sa.Text(), nullable=True),
+    sa.Column("width", sa.Integer(), nullable=True),
+    sa.Column("height", sa.Integer(), nullable=True),
+    sa.Column(
+        "probe_metadata",
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=True,
+    ),
+    sa.Column(
+        "status",
+        sa.Text(),
+        nullable=False,
+        server_default=sa.text("'ACTIVE'::text"),
+    ),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
+    sa.PrimaryKeyConstraint("id", name="media_objects_pkey"),
+    sa.UniqueConstraint("object_key", name="media_objects_object_key_key"),
+    sa.CheckConstraint(
+        "storage_backend IN ('LOCAL', 'S3')",
+        name="ck_media_objects_storage_backend",
+    ),
+    sa.CheckConstraint(
+        "size_bytes > 0",
+        name="ck_media_objects_size_bytes_pos",
+    ),
+    sa.CheckConstraint(
+        "duration_seconds IS NULL OR duration_seconds >= 0",
+        name="ck_media_objects_duration_nonneg",
+    ),
+    sa.CheckConstraint(
+        "status IN ('ACTIVE', 'DELETED', 'MISSING')",
+        name="ck_media_objects_status",
+    ),
+    sa.Index("ix_media_objects_sha256", "sha256"),
+)
+
 # 3. Anti-replay / integrity layer
 submissions = sa.Table(
     "submissions",
@@ -192,6 +259,7 @@ submissions = sa.Table(
         nullable=False,
         server_default=sa.text("false"),
     ),
+    sa.Column("media_object_id", postgresql.UUID(as_uuid=False), nullable=True),
     sa.PrimaryKeyConstraint("id", name="submissions_pkey"),
     sa.UniqueConstraint("file_sha256", name="submissions_file_sha256_key"),
     sa.ForeignKeyConstraint(
@@ -204,6 +272,13 @@ submissions = sa.Table(
         ["educators.id"],
         name="submissions_educator_id_fkey",
     ),
+    sa.ForeignKeyConstraint(
+        ["media_object_id"],
+        ["media_objects.id"],
+        name="submissions_media_object_id_fkey",
+        ondelete="SET NULL",
+    ),
+    sa.Index("ix_submissions_media_object_id", "media_object_id"),
 )
 
 # 4. Educator flag / dispute & conduct/security ticket tracking

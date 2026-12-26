@@ -1,9 +1,9 @@
 # services/submission.py
 """
-Video submission: SHA-256 dedup + database registration + leased job creation + safe rollback.
+Video submission: streaming temp write + `ffprobe` preflight validation + SHA-256 dedup
++ pluggable `media_objects` persistence + leased job creation + safe rollback.
 """
 
-import hashlib
 import json
 import os
 import tempfile
@@ -11,7 +11,13 @@ import uuid
 
 from psycopg2.extras import RealDictCursor
 
-from core.config import SECURITY_FLAG_REASON, logger
+from core.config import (
+    SECURITY_FLAG_REASON,
+    VIDEO_MAX_DURATION_SECONDS,
+    VIDEO_MAX_SIZE_MB,
+    VIDEO_MIN_DURATION_SECONDS,
+    logger,
+)
 from core.database import get_conn
 from core.models import safe_json
 from services.jobs import (
@@ -20,6 +26,47 @@ from services.jobs import (
     get_active_job,
     infer_task_type,
 )
+from services.media import validate_video_submission
+from services.storage import (
+    delete_media_object,
+    get_storage_backend,
+    infer_video_content_type,
+    store_media_file,
+)
+
+_UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+
+
+def _stream_uploaded_file_to_temp(uploaded_file, suffix: str) -> str:
+    """Stream an uploaded file object to a temporary file in 1 MiB chunks."""
+    if hasattr(uploaded_file, "seek"):
+        try:
+            uploaded_file.seek(0)
+        except Exception:
+            pass
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", delete=False, suffix=suffix) as tmp:
+            tmp_path = tmp.name
+            if hasattr(uploaded_file, "read"):
+                while True:
+                    chunk = uploaded_file.read(_UPLOAD_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    tmp.write(chunk)
+            elif hasattr(uploaded_file, "getvalue"):
+                tmp.write(uploaded_file.getvalue())
+            else:
+                raise TypeError("Unsupported uploaded_file object; expected read() or getvalue().")
+        return tmp_path
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def submit_video(
@@ -30,34 +77,49 @@ def submit_video(
     conversation: list,
     *,
     return_job: bool = False,
+    storage_backend=None,
 ):
     """
-    Register a video submission, atomically acquire a `QUEUED` processing job lease,
-    and return `tmp_path` (or `(tmp_path, job_id)` when `return_job=True`).
+    Stream upload to temp disk, run `validate_video_submission` preflight BEFORE creating
+    any DB rows or Celery jobs, store via `store_media_file(...)`, atomically link
+    `submissions.media_object_id` and acquire a `QUEUED` processing job lease.
+
+    Returns `legacy_path_or_key` (or `(legacy_path_or_key, job_id)` when `return_job=True`).
     """
     if not session_id or not educator_id:
         logger.error("services.submission - Invalid session or unauthenticated user.")
         raise RuntimeError("Invalid session or unauthenticated user.")
 
     logger.debug(f"services.submission - Processing video for session {session_id}")
-    file_bytes = uploaded_file.getvalue()
-    file_hash = hashlib.sha256(file_bytes).hexdigest()
 
-    extension = os.path.splitext(uploaded_file.name or "")[1].lower()
+    raw_filename = getattr(uploaded_file, "name", None) or "submission.mp4"
+    extension = os.path.splitext(raw_filename)[1].lower()
     if extension not in {".mp4", ".mov", ".webm"}:
         extension = ".mp4"
 
+    raw_mime = getattr(uploaded_file, "type", None) or ""
+    content_type = raw_mime.strip() or infer_video_content_type(raw_filename)
+
     tmp_path = None
     job_id = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=extension) as tmp:
-            tmp.write(file_bytes)
-            tmp_path = tmp.name
+    media_obj = None
+    active_backend = None
 
+    try:
+        # 1. Stream upload to scratch file & run ffprobe/size/duration/audio/video preflight FIRST
+        tmp_path = _stream_uploaded_file_to_temp(uploaded_file, suffix=extension)
+        probe = validate_video_submission(
+            tmp_path,
+            max_size_mb=VIDEO_MAX_SIZE_MB,
+            min_duration_s=VIDEO_MIN_DURATION_SECONDS,
+            max_duration_s=VIDEO_MAX_DURATION_SECONDS,
+        )
+        file_hash = probe.sha256
+
+        # 2. Serialize against session row, run SHA-256 duplicate/plagiarism check, then store media
         with get_conn() as conn:
             try:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    # Lock session row to serialize concurrent submissions
                     cur.execute(
                         "SELECT phase, round_number, conversation, state_data "
                         "FROM evaluation_sessions WHERE id = %s FOR UPDATE",
@@ -89,7 +151,6 @@ def submit_video(
                     if existing:
                         orig_ed = existing.get("educator_id")
                         if orig_ed == educator_id:
-                            # Branch A: Honest Mistake
                             logger.warning(
                                 f"services.submission - Honest duplicate by {educator_id}"
                             )
@@ -98,7 +159,6 @@ def submit_video(
                                 "Please record a fresh response for this question!"
                             )
                         else:
-                            # Branch B: Genuine Cheating / Plagiarism
                             logger.critical(
                                 f"services.submission - PLAGIARISM: {educator_id} copied {orig_ed}"
                             )
@@ -126,17 +186,34 @@ def submit_video(
                                 "Your session has been placed on hold for review by a Master Trainer."
                             )
 
-                    # ── Register valid submission + leased QUEUED job ───────────
+                    # ── Persist media object + register submission + leased QUEUED job ──
+                    active_backend = (
+                        storage_backend
+                        if storage_backend is not None
+                        else get_storage_backend()
+                    )
+                    media_obj = store_media_file(
+                        tmp_path,
+                        session_id=session_id,
+                        filename=raw_filename,
+                        content_type=content_type,
+                        probe_result=probe,
+                        sha256=file_hash,
+                        storage_backend=active_backend,
+                        cur=cur,
+                    )
+
                     cur.execute(
                         "INSERT INTO submissions "
-                        "(id, session_id, educator_id, file_sha256, task_type) "
-                        "VALUES (%s, %s, %s, %s, %s)",
+                        "(id, session_id, educator_id, file_sha256, task_type, media_object_id) "
+                        "VALUES (%s, %s, %s, %s, %s, %s)",
                         (
                             str(uuid.uuid4()),
                             session_id,
                             educator_id,
                             file_hash,
                             task_type,
+                            media_obj["id"],
                         ),
                     )
 
@@ -150,7 +227,6 @@ def submit_video(
                     )
                     job_id = job["id"]
 
-                    # Append answer marker to conversation & move phase
                     conversation.append({"type": "answer", "content": "[Video queued]"})
 
                     cur.execute(
@@ -163,20 +239,38 @@ def submit_video(
                     )
                 conn.commit()
                 logger.info(
-                    f"services.submission - Registered video {file_hash[:12]} with job {job_id[:8]}"
+                    f"services.submission - Registered video {file_hash[:12]} "
+                    f"(media={str(media_obj['id'])[:8]}) with job {job_id[:8]}"
                 )
             except Exception as e:
                 conn.rollback()
+                if media_obj and active_backend is not None:
+                    try:
+                        active_backend.delete_object(media_obj["object_key"])
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            f"services.submission - Could not roll back stored media object "
+                            f"{media_obj.get('object_key')}: {cleanup_exc}"
+                        )
                 logger.error(f"services.submission - DB transaction failed: {e}")
                 raise
 
-        return (tmp_path, job_id) if return_job else tmp_path
+        # Keep legacy path/key populated for backward-compatible callers
+        if media_obj["storage_backend"] == "LOCAL" and active_backend is not None:
+            local_src = active_backend.get_playback_source(media_obj["object_key"])
+            legacy_ref = str(local_src) if local_src is not None else media_obj["object_key"]
+        else:
+            legacy_ref = media_obj["object_key"]
 
-    except Exception:
+        return (legacy_ref, job_id) if return_job else legacy_ref
+
+    finally:
         if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
-            logger.debug(f"services.submission - Cleaned up temp file {tmp_path}")
-        raise
+            try:
+                os.remove(tmp_path)
+                logger.debug(f"services.submission - Cleaned up upload scratch file {tmp_path}")
+            except OSError:
+                pass
 
 
 def revert_submission(session_id: str, *, cancel_job_id: str | None = None):
@@ -187,6 +281,8 @@ def revert_submission(session_id: str, *, cancel_job_id: str | None = None):
     logger.warning(
         f"services.submission - Reverting submission for session {session_id}"
     )
+    orphan_media_ids: list[str] = []
+
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -269,7 +365,23 @@ def revert_submission(session_id: str, *, cancel_job_id: str | None = None):
                     "SELECT id FROM submissions "
                     "WHERE session_id = %s AND task_type = %s "
                     "ORDER BY created_at DESC LIMIT 1"
-                    ")",
+                    ") RETURNING media_object_id",
                     (session_id, task_type),
                 )
+                for deleted_row in cur.fetchall():
+                    mid = (
+                        deleted_row.get("media_object_id")
+                        if isinstance(deleted_row, dict)
+                        else deleted_row[0]
+                    )
+                    if mid:
+                        orphan_media_ids.append(str(mid))
         conn.commit()
+
+    for mid in orphan_media_ids:
+        try:
+            delete_media_object(mid)
+        except Exception as cleanup_exc:
+            logger.warning(
+                f"services.submission - Could not delete reverted media object {mid}: {cleanup_exc}"
+            )

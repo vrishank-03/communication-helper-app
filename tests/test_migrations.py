@@ -75,7 +75,7 @@ class TestPhase01Migrations(unittest.TestCase):
         get_expected_revision.cache_clear()
 
     def test_expected_head_is_single_baseline_revision(self):
-        self.assertEqual(get_expected_revision(), "0004_educator_lms_sso_and_roster")
+        self.assertEqual(get_expected_revision(), "0005_media_objects_and_storage")
 
     def test_init_db_removed_from_database_and_app(self):
         self.assertFalse(
@@ -96,10 +96,10 @@ class TestPhase01Migrations(unittest.TestCase):
             verify_db_schema(conn=conn2)
 
         self.assertIn("alembic_version", str(ctx.exception))
-        self.assertIn("0004_educator_lms_sso_and_roster", str(ctx.exception))
+        self.assertIn("0005_media_objects_and_storage", str(ctx.exception))
         self.assertIn("alembic upgrade head", str(ctx.exception))
         self.assertIsNone(ctx.exception.current_revisions)
-        self.assertEqual(ctx.exception.expected_revision, "0004_educator_lms_sso_and_roster")
+        self.assertEqual(ctx.exception.expected_revision, "0005_media_objects_and_storage")
 
     def test_empty_alembic_version_table_fails_fast(self):
         conn = _FakeConn(rows=[])
@@ -116,14 +116,14 @@ class TestPhase01Migrations(unittest.TestCase):
 
         msg = str(ctx.exception)
         self.assertIn("0000_legacy_rev", msg)
-        self.assertIn("0004_educator_lms_sso_and_roster", msg)
+        self.assertIn("0005_media_objects_and_storage", msg)
         self.assertIn("alembic upgrade head", msg)
         self.assertEqual(ctx.exception.current_revisions, ("0000_legacy_rev",))
-        self.assertEqual(ctx.exception.expected_revision, "0004_educator_lms_sso_and_roster")
+        self.assertEqual(ctx.exception.expected_revision, "0005_media_objects_and_storage")
 
     def test_matching_revision_caches_across_reruns_and_failures_do_not_cache(self):
         bad_conn = _FakeConn(rows=[("0000_stale",)])
-        good_conn = _FakeConn(rows=[("0004_educator_lms_sso_and_roster",)])
+        good_conn = _FakeConn(rows=[("0005_media_objects_and_storage",)])
 
         with patch.object(database, "get_conn", side_effect=[bad_conn, good_conn]) as mocked_get_conn:
             # 1. Startup fails on stale DB -> must NOT cache failure
@@ -133,12 +133,12 @@ class TestPhase01Migrations(unittest.TestCase):
 
             # 2. Next request after migration succeeds -> queries DB and caches result
             rev = verify_db_schema()
-            self.assertEqual(rev, "0004_educator_lms_sso_and_roster")
+            self.assertEqual(rev, "0005_media_objects_and_storage")
             self.assertEqual(mocked_get_conn.call_count, 2)
 
             # 3. Subsequent Streamlit rerun -> zero DB connections opened
             rev_cached = verify_db_schema()
-            self.assertEqual(rev_cached, "0004_educator_lms_sso_and_roster")
+            self.assertEqual(rev_cached, "0005_media_objects_and_storage")
             self.assertEqual(mocked_get_conn.call_count, 2)
 
     def test_offline_sql_generation_succeeds(self):
@@ -162,11 +162,12 @@ class TestPhase01Migrations(unittest.TestCase):
         self.assertIn("CREATE TABLE auth_sessions", proc.stdout)
         self.assertIn("CREATE TABLE cohorts", proc.stdout)
         self.assertIn("CREATE TABLE sso_consumed_tokens", proc.stdout)
+        self.assertIn("CREATE TABLE media_objects", proc.stdout)
         self.assertIn("INSERT INTO alembic_version", proc.stdout)
 
     def test_live_database_matches_alembic_head_and_check(self):
         rev = verify_db_schema(force=True)
-        self.assertEqual(rev, "0004_educator_lms_sso_and_roster")
+        self.assertEqual(rev, "0005_media_objects_and_storage")
 
         proc = subprocess.run(
             [sys.executable, "-m", "alembic", "check"],

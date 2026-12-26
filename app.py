@@ -9,7 +9,14 @@ import time
 
 import streamlit as st
 
-from core.config import LMS_PORTAL_URL, WEEKLY_EVAL_LIMIT, logger
+from core.config import (
+    LMS_PORTAL_URL,
+    UI_EXPIRED_LEASE_GRACE_SECONDS,
+    UI_LONG_RUNNING_NOTICE_SECONDS,
+    UI_POLL_INTERVAL_SECONDS,
+    WEEKLY_EVAL_LIMIT,
+    logger,
+)
 from core.database import SchemaVersionError, verify_db_schema
 from core.models import SESSION_DEFAULTS
 from services.auth import find_active_session, get_weekly_evaluations
@@ -29,6 +36,7 @@ from services.jobs import (
     infer_task_type,
     recover_expired_leases,
 )
+from services.media import MediaValidationError
 from services.scenario import generate_scenario
 from services.session import create_session, hydrate_from_row, reset_session, sync_from_db
 from services.submission import revert_submission, submit_video
@@ -290,6 +298,8 @@ elif phase in ("AWAITING_VIDEO", "FOLLOW_UP"):
             st.warning(str(exc))
             sync_from_db(force=True)
             st.rerun()
+        except MediaValidationError as exc:
+            st.error(str(exc))
         except ValueError as exc:
             st.error(str(exc))
             sync_from_db(force=True)
@@ -311,7 +321,7 @@ elif phase == "PROCESSING_VIDEO":
     )
     render_conversation(include_internal=False)
 
-    @st.fragment(run_every=3)
+    @st.fragment(run_every=UI_POLL_INTERVAL_SECONDS)
     def _poll():
         from core.database import get_conn as _gc
 
@@ -364,12 +374,12 @@ elif phase == "PROCESSING_VIDEO":
 
         # Only allow resetting once NO active worker lease is running (fixes C4 360s vs 900s race)
         if active_job is not None:
-            if elapsed_seconds > 180:
+            if elapsed_seconds > UI_LONG_RUNNING_NOTICE_SECONDS:
                 st.caption(
                     "Evaluation worker is still actively processing your video. "
                     "Reset stays locked until the active worker lease finishes."
                 )
-        elif elapsed_seconds > 15:
+        elif elapsed_seconds > UI_EXPIRED_LEASE_GRACE_SECONDS:
             st.markdown("---")
             st.warning(
                 "No active evaluation worker lease is running for this submission. "

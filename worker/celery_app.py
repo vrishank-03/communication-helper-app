@@ -25,22 +25,33 @@ from google.genai import types
 from google.genai import errors as genai_errors
 
 from core.config import (
-    MODEL_CHAIN, MODEL_CASCADE_PASSES, MODEL_CALL_DEADLINE_S,
-    MODEL_COOLDOWN_SECONDS, TEXT_REQUEST_TIMEOUT_MS, logger,
+    CELERY_BROKER_URL,
+    CELERY_TASK_SOFT_TIME_LIMIT_S,
+    CELERY_TASK_TIME_LIMIT_S,
+    CELERY_VISIBILITY_TIMEOUT_S,
+    MODEL_CHAIN,
+    MODEL_CASCADE_PASSES,
+    MODEL_CALL_DEADLINE_S,
+    MODEL_COOLDOWN_SECONDS,
+    TEXT_REQUEST_TIMEOUT_MS,
+    logger,
 )
 from core.models import now_iso
 
 # ── Celery ───────────────────────────────────────────────────
 celery_app = Celery(
     "evaluation_tasks",
-    broker=os.getenv("CELERY_BROKER_URL", "redis://localhost:6380/0"),
+    broker=CELERY_BROKER_URL,
+    include=["worker.task"],
 )
 celery_app.conf.update(
     broker_connection_retry_on_startup=True,
-    broker_transport_options={"visibility_timeout": 7200},
+    broker_transport_options={"visibility_timeout": CELERY_VISIBILITY_TIMEOUT_S},
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
+    task_soft_time_limit=CELERY_TASK_SOFT_TIME_LIMIT_S,
+    task_time_limit=CELERY_TASK_TIME_LIMIT_S,
 )
 
 # ── API Key ──────────────────────────────────────────────────

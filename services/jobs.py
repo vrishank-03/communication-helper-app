@@ -28,6 +28,7 @@ from core.config import (
 )
 from core.database import get_conn
 from core.models import safe_json
+from services.storage import session_has_retained_media
 
 ACTIVE_JOB_STATUSES = ("QUEUED", "RUNNING")
 
@@ -522,7 +523,9 @@ def enqueue_retry_submission(
     using the true `task_type` (`INITIAL` vs `FOLLOW_UP`), then dispatch to Celery.
     """
     retained_path = os.path.join(str(retained_video_dir), f"{session_id}.mp4")
-    if not os.path.exists(retained_path):
+    if not os.path.exists(retained_path) and not session_has_retained_media(
+        session_id, retained_video_dir=retained_video_dir
+    ):
         raise ValueError(
             "The retained video for this session is no longer available. "
             "Please click 'Start Fresh (Upload new video)' to upload again."
@@ -669,9 +672,14 @@ def recover_expired_leases(
                 retained_file = os.path.join(
                     str(retained_video_dir), f"{job['session_id']}.mp4"
                 )
+                has_retained = os.path.exists(retained_file) or session_has_retained_media(
+                    job["session_id"],
+                    task_type=job["task_type"],
+                    retained_video_dir=retained_video_dir,
+                )
                 can_auto_requeue = (
                     s_phase == "PROCESSING_VIDEO"
-                    and os.path.exists(retained_file)
+                    and has_retained
                     and int(job["attempt"] or 1) <= int(max_recoveries)
                 )
 

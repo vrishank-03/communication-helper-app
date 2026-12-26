@@ -36,6 +36,34 @@ def get_config(key, default=None):
         return config_data[key]
     return default
 
+
+def _get_bool(key: str, default: bool = False) -> bool:
+    raw = get_config(key, None)
+    if raw is None:
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    val = str(raw).strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off", ""}:
+        return False
+    return bool(default)
+
+
+def _get_int(key: str, default: int) -> int:
+    raw = get_config(key, None)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    return int(raw)
+
+
+def _get_float(key: str, default: float) -> float:
+    raw = get_config(key, None)
+    if raw is None or str(raw).strip() == "":
+        return float(default)
+    return float(raw)
+
 # ---------------------------------------------------------
 # 3. DATABASE & SECRETS SETTINGS
 # ---------------------------------------------------------
@@ -50,6 +78,7 @@ DATABASE_URL = get_config(
     f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}",
 )
 REDIS_URL = get_config("REDIS_URL", "redis://localhost:6379/0")
+CELERY_BROKER_URL = get_config("CELERY_BROKER_URL", "redis://localhost:6380/0")
 GEMINI_API_KEY = get_config("GEMINI_API_KEY", "")
 
 # ---------------------------------------------------------
@@ -83,24 +112,76 @@ MODEL_CHAIN = [
 
 FAILSAFE_MODEL = MODEL_CHAIN[-1]
 
-# ── Upstream resilience ─────────────────────────────────────
+# ── Upstream resilience & Worker / UI Timeout Alignment (Phase 0.5) ──
 VIDEO_REQUEST_TIMEOUT_MS = 150_000   # per transcription request (video input)
 TEXT_REQUEST_TIMEOUT_MS = 60_000     # per text-only grading / moderation request
 MODEL_CASCADE_PASSES = 2             # passes over MODEL_CHAIN inside one call
 MODEL_CALL_DEADLINE_S = 480          # hard wall-clock budget for one call_model()
 MODEL_COOLDOWN_SECONDS = 90          # skip a model for this long after a 429/503/timeout
-UPLOAD_MAX_WAIT_S = 300              # max time to wait for Google to finish processing a file
+UPLOAD_TIMEOUT_S = _get_int("UPLOAD_TIMEOUT_S", 180)
+UPLOAD_POLL_S = _get_int("UPLOAD_POLL_S", 3)
+UPLOAD_MAX_WAIT_S = UPLOAD_TIMEOUT_S # alias preserved for backward compatibility
+
+# Single source of truth for job wall-clock deadline, Celery soft/hard limits,
+# lease TTL/heartbeat, and Streamlit UI polling thresholds.
+JOB_DEADLINE_S = _get_int("JOB_DEADLINE_S", 900)
+CELERY_TASK_SOFT_TIME_LIMIT_S = max(
+    JOB_DEADLINE_S + 30,
+    _get_int("CELERY_TASK_SOFT_TIME_LIMIT_S", JOB_DEADLINE_S + 60),
+)
+CELERY_TASK_TIME_LIMIT_S = max(
+    CELERY_TASK_SOFT_TIME_LIMIT_S + 30,
+    _get_int("CELERY_TASK_TIME_LIMIT_S", CELERY_TASK_SOFT_TIME_LIMIT_S + 60),
+)
+CELERY_VISIBILITY_TIMEOUT_S = max(
+    CELERY_TASK_TIME_LIMIT_S * 2,
+    _get_int("CELERY_VISIBILITY_TIMEOUT_S", 7200),
+)
 
 # When every model is overloaded the job is re-queued instead of failing.
 # One entry per deferred retry (seconds) -> ~40 minutes of automatic recovery.
 DEFERRED_RETRY_SCHEDULE = (60, 180, 420, 900, 1200)
 EDUCATOR_SELF_RETRY_LIMIT = 3        # "Retry evaluation" clicks allowed per session
-PROCESSING_STALE_SECONDS = 600       # RUNNING/QUEUED longer than this = stuck
-JOB_QUEUE_LEASE_SECONDS = 120        # lease window for a QUEUED job awaiting a worker
-JOB_RUNNING_LEASE_SECONDS = 90       # rolling worker lease TTL, renewed via heartbeat
-JOB_HEARTBEAT_SECONDS = 25           # worker lease renewal interval while alive
-JOB_MAX_LEASE_RECOVERIES = 1         # automatic crash-recovery re-queues per submission
+PROCESSING_STALE_SECONDS = _get_int("PROCESSING_STALE_SECONDS", CELERY_TASK_TIME_LIMIT_S)
+JOB_QUEUE_LEASE_SECONDS = _get_int("JOB_QUEUE_LEASE_SECONDS", 120)
+JOB_RUNNING_LEASE_SECONDS = _get_int("JOB_RUNNING_LEASE_SECONDS", 90)
+JOB_HEARTBEAT_SECONDS = _get_int("JOB_HEARTBEAT_SECONDS", 25)
+JOB_MAX_LEASE_RECOVERIES = _get_int("JOB_MAX_LEASE_RECOVERIES", 1)
+UI_POLL_INTERVAL_SECONDS = _get_int("UI_POLL_INTERVAL_SECONDS", 3)
+UI_LONG_RUNNING_NOTICE_SECONDS = _get_int("UI_LONG_RUNNING_NOTICE_SECONDS", 180)
+UI_EXPIRED_LEASE_GRACE_SECONDS = _get_int("UI_EXPIRED_LEASE_GRACE_SECONDS", 15)
 RETAINED_VIDEO_DIR = BASE_DIR / "data" / "retained_videos"
+
+# ── Storage Abstraction & Media Preflight (Phase 0.5) ────────
+STORAGE_BACKENDS = ("LOCAL", "S3")
+_raw_storage_backend = str(get_config("STORAGE_BACKEND", "LOCAL") or "LOCAL").strip().upper()
+if _raw_storage_backend not in STORAGE_BACKENDS:
+    logger.error(
+        f"core.config - Invalid STORAGE_BACKEND {_raw_storage_backend!r}; "
+        f"expected one of {STORAGE_BACKENDS}. Falling back to 'LOCAL'."
+    )
+    _raw_storage_backend = "LOCAL"
+STORAGE_BACKEND = _raw_storage_backend
+
+LOCAL_STORAGE_ROOT = Path(
+    str(get_config("LOCAL_STORAGE_ROOT", str(BASE_DIR / "data" / "media")) or (BASE_DIR / "data" / "media"))
+).resolve()
+
+S3_ENDPOINT_URL = (str(get_config("S3_ENDPOINT_URL", "") or "").strip()) or None
+S3_BUCKET = (str(get_config("S3_BUCKET", "") or "").strip()) or None
+S3_ACCESS_KEY_ID = (str(get_config("S3_ACCESS_KEY_ID", "") or "").strip()) or None
+S3_SECRET_ACCESS_KEY = (str(get_config("S3_SECRET_ACCESS_KEY", "") or "").strip()) or None
+S3_REGION = str(get_config("S3_REGION", "auto") or "auto").strip()
+S3_PREFIX = str(get_config("S3_PREFIX", "educator-eval") or "").strip().strip("/")
+S3_PRESIGNED_TTL_SECONDS = _get_int("S3_PRESIGNED_TTL_SECONDS", 900)
+
+FFPROBE_BIN = str(get_config("FFPROBE_BIN", "ffprobe") or "ffprobe").strip()
+FFPROBE_TIMEOUT_SECONDS = _get_int("FFPROBE_TIMEOUT_SECONDS", 20)
+MEDIA_REQUIRE_FFPROBE = _get_bool("MEDIA_REQUIRE_FFPROBE", False)
+
+VIDEO_MIN_DURATION_SECONDS = _get_float("VIDEO_MIN_DURATION_SECONDS", 5.0)
+VIDEO_MAX_DURATION_SECONDS = _get_float("VIDEO_MAX_DURATION_SECONDS", 240.0)
+VIDEO_MAX_SIZE_MB = _get_int("VIDEO_MAX_SIZE_MB", 200)
 
 # ── Content Types ────────────────────────────────────────────
 INVALID_CONTENT_TYPES = {
