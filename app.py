@@ -9,10 +9,18 @@ import time
 
 import streamlit as st
 
-from core.config import WEEKLY_EVAL_LIMIT
+from core.config import LMS_PORTAL_URL, WEEKLY_EVAL_LIMIT, logger
 from core.database import SchemaVersionError, verify_db_schema
 from core.models import SESSION_DEFAULTS
-from services.auth import ensure_educator, find_active_session, get_weekly_evaluations
+from services.auth import find_active_session, get_weekly_evaluations
+from services.educator_auth import (
+    EducatorAuthError,
+    authenticate_local_dev_educator,
+    exchange_lms_sso_token,
+    get_educator_auth_mode,
+    logout_educator_session,
+    validate_educator_session,
+)
 from services.jobs import (
     ActiveJobLeaseError,
     enqueue_retry_submission,
@@ -31,14 +39,57 @@ from ui.styles import inject_styles
 from worker.task import process_video_submission
 
 
+_AUTH_NOTICE_KEY = "_educator_auth_notice"
+_SESSION_LOST_MSG = (
+    "Your educator session has expired or been revoked. "
+    "Please open the evaluation again from the OLL LMS Teacher Portal."
+)
+
+
 def _return_to_portal_home():
     """Detach from a finished/held session so the educator can return to the portal start screen."""
     ed_id = st.session_state.get("educator_id")
     ed_name = st.session_state.get("educator_name")
+    ed_email = st.session_state.get("educator_email")
+    token = st.session_state.get("educator_session_token")
     reset_session()
     st.session_state.educator_id = ed_id
     st.session_state.educator_name = ed_name
-    st.session_state.phase = "NOT_STARTED" if ed_id else "LOGIN"
+    st.session_state.educator_email = ed_email
+    st.session_state.educator_session_token = token
+    st.session_state.phase = "NOT_STARTED" if (ed_id and token) else "LOGIN"
+
+
+def _client_meta() -> tuple[str | None, str | None]:
+    """Best-effort client IP and User-Agent for auth_sessions auditing."""
+    ip = ua = None
+    try:
+        ua = st.context.headers.get("User-Agent")
+    except Exception:
+        pass
+    try:
+        ip = st.context.ip_address
+    except Exception:
+        pass
+    return ip, ua
+
+
+def _sign_in_educator(result: dict) -> None:
+    """Store a freshly minted educator session and hydrate any active evaluation."""
+    previous = st.session_state.get("educator_session_token")
+    if previous and previous != result["token"]:
+        logout_educator_session(previous)
+    educator = result["educator"]
+    reset_session()
+    st.session_state.educator_session_token = result["token"]
+    st.session_state.educator_id = educator["id"]
+    st.session_state.educator_name = educator["name"]
+    st.session_state.educator_email = educator.get("email")
+    active = find_active_session(educator["id"])
+    if active:
+        hydrate_from_row(active)
+    else:
+        st.session_state.phase = "NOT_STARTED"
 
 
 # ═════════════════════════════════════════════════════════════
@@ -76,12 +127,58 @@ if is_admin_view:
 # ═════════════════════════════════════════════════════════════
 # EDUCATOR PORTAL
 # ═════════════════════════════════════════════════════════════
-st.sidebar.title("OLL Educator Portal")
-if st.sidebar.button("Logout"):
-    reset_session()
+
+# 1. LMS SSO handoff: consume ?sso_token= once, then strip it from the URL before rerunning
+_sso_token = st.query_params.get("sso_token")
+if _sso_token:
+    del st.query_params["sso_token"]
+    _ip, _ua = _client_meta()
+    try:
+        _result = exchange_lms_sso_token(_sso_token, ip=_ip, user_agent=_ua)
+        _sign_in_educator(_result)
+        st.session_state[_AUTH_NOTICE_KEY] = (
+            "success",
+            f"Signed in via OLL LMS as {_result['educator']['name']}.",
+        )
+    except EducatorAuthError as exc:
+        st.session_state[_AUTH_NOTICE_KEY] = ("error", f"LMS sign-in failed: {exc}")
+    except Exception:
+        logger.exception("app - Unexpected LMS SSO handoff failure")
+        st.session_state[_AUTH_NOTICE_KEY] = (
+            "error",
+            "LMS sign-in failed due to an unexpected server error. Please try again from the LMS.",
+        )
     st.rerun()
 
+# 2. Per-rerun session enforcement (expiry, revocation, suspension)
+_edu_token = st.session_state.get("educator_session_token")
+if _edu_token:
+    _live = validate_educator_session(_edu_token)
+    if _live is None:
+        reset_session()
+        st.session_state[_AUTH_NOTICE_KEY] = ("error", _SESSION_LOST_MSG)
+    else:
+        st.session_state.educator_id = _live["educator"]["id"]
+        st.session_state.educator_name = _live["educator"]["name"]
+        st.session_state.educator_email = _live["educator"].get("email")
+elif st.session_state.get("educator_id") or st.session_state.phase != "LOGIN":
+    reset_session()  # no authenticated session -> never trust UI identity state
+
+st.sidebar.title("OLL Educator Portal")
+if st.session_state.get("educator_session_token"):
+    st.sidebar.caption(f"Signed in as **{st.session_state.educator_name}**")
+    if st.sidebar.button("Logout", key="educator_logout_btn"):
+        logout_educator_session(st.session_state.educator_session_token)
+        reset_session()
+        st.session_state[_AUTH_NOTICE_KEY] = ("info", "You have been signed out.")
+        st.rerun()
+
 st.title("Educator Evaluation Protocol")
+
+_notice = st.session_state.pop(_AUTH_NOTICE_KEY, None)
+if _notice:
+    _kind, _msg = _notice
+    {"success": st.success, "info": st.info}.get(_kind, st.error)(_msg)
 
 if st.session_state.get("session_id") and st.session_state.phase not in {"LOGIN", "NOT_STARTED"}:
     sync_from_db()
@@ -89,28 +186,29 @@ if st.session_state.get("session_id") and st.session_state.phase not in {"LOGIN"
 phase = st.session_state.phase
 
 if phase == "LOGIN":
-    st.markdown("Please log in with your Educator ID to continue.")
-    emp_id = st.text_input("Educator ID (e.g., EMP-104)").strip().upper()
-    emp_name = st.text_input("Full Name").strip()
-
-    if st.button("Authenticate"):
-        if not emp_id or not emp_name:
-            st.error("Both ID and Name are required.")
-        else:
-            ensure_educator(emp_id, emp_name)
-            active = find_active_session(emp_id)
-
-            st.session_state.educator_id = emp_id
-            st.session_state.educator_name = emp_name
-
-            if active:
-                hydrate_from_row(active)
-                st.success("Welcome back. Resuming your active session.")
-                time.sleep(0.5)
+    if get_educator_auth_mode() == "LMS_SSO":
+        st.markdown("### Sign in through the OLL LMS")
+        st.info(
+            "Please open the Educator Evaluation from the **OLL LMS Teacher Portal** "
+            "(top navigation bar). You will be signed in automatically."
+        )
+        st.link_button("Go to OLL LMS Teacher Portal", LMS_PORTAL_URL)
+    else:
+        st.markdown("### Educator Sign In (Local Development)")
+        ident = st.text_input("Educator ID or Email", key="educator_login_identifier")
+        if st.button("Sign In", key="educator_login_btn"):
+            _ip, _ua = _client_meta()
+            try:
+                _sign_in_educator(
+                    authenticate_local_dev_educator(ident, ip=_ip, user_agent=_ua)
+                )
                 st.rerun()
-            else:
-                st.session_state.phase = "NOT_STARTED"
-                st.rerun()
+            except EducatorAuthError as exc:
+                st.error(str(exc))
+        st.caption(
+            "Roster-only sign-in: educators must be pre-registered by an administrator. "
+            "LMS handoff links (`?sso_token=...`) are also supported."
+        )
 
 elif phase == "NOT_STARTED":
     st.markdown(

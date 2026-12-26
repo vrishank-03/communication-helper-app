@@ -10,7 +10,24 @@ from sqlalchemy.dialects import postgresql
 
 metadata = sa.MetaData()
 
-# 1. Identity layer
+# 0. Training cohorts (Phase 0.4)
+cohorts = sa.Table(
+    "cohorts",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
+    sa.Column("name", sa.Text(), nullable=False),
+    sa.Column("training_completed_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.PrimaryKeyConstraint("id", name="cohorts_pkey"),
+    sa.UniqueConstraint("name", name="cohorts_name_key"),
+)
+
+# 1. Identity layer (roster + LMS SSO identity, Phase 0.4)
 educators = sa.Table(
     "educators",
     metadata,
@@ -24,7 +41,73 @@ educators = sa.Table(
     ),
     sa.Column("suspended_at", sa.DateTime(timezone=False), nullable=True),
     sa.Column("suspension_reason", sa.Text(), nullable=True),
+    sa.Column("external_lms_id", sa.Text(), nullable=True),
+    sa.Column("email", sa.Text(), nullable=True),
+    sa.Column("phone", sa.Text(), nullable=True),
+    sa.Column(
+        "status",
+        sa.Text(),
+        nullable=False,
+        server_default=sa.text("'ACTIVE'::text"),
+    ),
+    sa.Column(
+        "first_time_educator",
+        sa.Boolean(),
+        nullable=False,
+        server_default=sa.text("false"),
+    ),
+    sa.Column(
+        "onboarding_classes_completed",
+        sa.Integer(),
+        nullable=False,
+        server_default=sa.text("0"),
+    ),
+    sa.Column("cohort_id", postgresql.UUID(as_uuid=False), nullable=True),
     sa.PrimaryKeyConstraint("id", name="educators_pkey"),
+    sa.CheckConstraint(
+        "status IN ('INVITED', 'ACTIVE', 'SUSPENDED', 'ARCHIVED')",
+        name="ck_educators_status",
+    ),
+    sa.CheckConstraint(
+        "onboarding_classes_completed >= 0",
+        name="ck_educators_onboarding_classes_nonneg",
+    ),
+    sa.ForeignKeyConstraint(
+        ["cohort_id"],
+        ["cohorts.id"],
+        name="educators_cohort_id_fkey",
+        ondelete="SET NULL",
+    ),
+    sa.Index(
+        "uq_educators_external_lms_id",
+        "external_lms_id",
+        unique=True,
+        postgresql_where=sa.text("external_lms_id IS NOT NULL"),
+    ),
+    sa.Index(
+        "uq_educators_email_lower",
+        sa.text("lower(email)"),
+        unique=True,
+        postgresql_where=sa.text("email IS NOT NULL"),
+    ),
+    sa.Index("ix_educators_cohort_id", "cohort_id"),
+)
+
+# 1b. Single-use LMS SSO JWT ledger for replay protection (Phase 0.4)
+sso_consumed_tokens = sa.Table(
+    "sso_consumed_tokens",
+    metadata,
+    sa.Column("jti", sa.Text(), nullable=False),
+    sa.Column("subject_id", sa.Text(), nullable=False),
+    sa.Column(
+        "consumed_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("CURRENT_TIMESTAMP"),
+    ),
+    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    sa.PrimaryKeyConstraint("jti", name="sso_consumed_tokens_pkey"),
+    sa.Index("ix_sso_consumed_tokens_expires_at", "expires_at"),
 )
 
 # 2. Evaluation state-machine

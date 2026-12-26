@@ -9,6 +9,8 @@ SESSION_DEFAULTS = {
     "session_id": None,
     "educator_id": None,
     "educator_name": None,
+    "educator_email": None,
+    "educator_session_token": None,   # raw bearer token for auth_sessions (Phase 0.4)
     "phase": "LOGIN",
     "scenario": None,
     "conversation": [],

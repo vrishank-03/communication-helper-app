@@ -118,6 +118,25 @@ ADMIN_ROLES = ("REVIEWER", "SENIOR_REVIEWER", "CONTENT_EDITOR", "SUPERADMIN")
 ADMIN_STATUSES = ("ACTIVE", "DISABLED")
 ADMIN_SESSION_TTL_HOURS = int(get_config("ADMIN_SESSION_TTL_HOURS", "12"))
 
+# ── Educator Auth / LMS SSO Handoff (Phase 0.4) ─────────────
+# Shared HS256 secret with the OLL LMS. Never hardcoded: SSO fails closed when unset.
+EDUCATOR_AUTH_MODES = ("LMS_SSO", "LOCAL_DEV")
+EDUCATOR_STATUSES = ("INVITED", "ACTIVE", "SUSPENDED", "ARCHIVED")
+LMS_SSO_SECRET = (str(get_config("LMS_SSO_SECRET", "") or "").strip()) or None
+_raw_auth_mode = str(get_config("EDUCATOR_AUTH_MODE", "") or "").strip().upper()
+if _raw_auth_mode not in EDUCATOR_AUTH_MODES:
+    if _raw_auth_mode:
+        logger.error(
+            f"core.config - Invalid EDUCATOR_AUTH_MODE {_raw_auth_mode!r}; "
+            f"expected one of {EDUCATOR_AUTH_MODES}. Falling back to auto-detection."
+        )
+    _raw_auth_mode = "LMS_SSO" if LMS_SSO_SECRET else "LOCAL_DEV"
+EDUCATOR_AUTH_MODE = _raw_auth_mode
+LMS_PORTAL_URL = str(get_config("LMS_PORTAL_URL", "https://lms.oll.co/teacher"))
+LMS_SSO_MAX_TTL_SECONDS = int(get_config("LMS_SSO_MAX_TTL_SECONDS", "300"))
+LMS_SSO_CLOCK_SKEW_SECONDS = int(get_config("LMS_SSO_CLOCK_SKEW_SECONDS", "30"))
+EDUCATOR_SESSION_TTL_HOURS = float(get_config("EDUCATOR_SESSION_TTL_HOURS", "8"))
+
 # ── Review Workflow ──────────────────────────────────────────
 SECURITY_FLAG_REASON = "CRITICAL_SECURITY_FLAG"
 CONDUCT_FLAG_REASON = "CONDUCT_FLAG"
